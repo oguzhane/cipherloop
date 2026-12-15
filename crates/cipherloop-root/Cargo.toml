@@ -1,0 +1,28 @@
+[package]
+name = "cipherloop-root"
+description = "Offline (air-gapped) root authority for cipherloop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cipherloop-root"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cipherloop-core.workspace = true
+clap.workspace = true
+hex.workspace = true
+rpassword.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "cipherloop-core"
+description = "Shared types, encodings and cryptography for cipherloop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+umbral-pre.workspace = true
+zeroize.workspace = true
