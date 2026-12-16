@@ -25,14 +25,15 @@ the shared types and crypto this crate builds on.
 3. [Runtime model](#3-runtime-model)
 4. [Request authentication](#4-request-authentication)
 5. [Endpoints](#5-endpoints)
-6. [Storage](#6-storage)
-7. [Membership lifecycle](#7-membership-lifecycle)
-8. [Key flows](#8-key-flows)
-9. [Error handling](#9-error-handling)
-10. [Operator CLI and configuration](#10-operator-cli-and-configuration)
-11. [Security properties](#11-security-properties)
-12. [Limits and trade-offs](#12-limits-and-trade-offs)
-13. [Tests](#13-tests)
+6. [Wire format](#6-wire-format)
+7. [Storage](#7-storage)
+8. [Membership lifecycle](#8-membership-lifecycle)
+9. [Key flows](#9-key-flows)
+10. [Error handling](#10-error-handling)
+11. [Operator CLI and configuration](#11-operator-cli-and-configuration)
+12. [Security properties](#12-security-properties)
+13. [Limits and trade-offs](#13-limits-and-trade-offs)
+14. [Tests](#14-tests)
 
 ---
 
@@ -177,7 +178,7 @@ but only a correctly signed one is applied.
    hash, exact coverage of new memberships, and every kfrag.
 4. On failure, return 409 if the version isn't newer than the current one (a stale or replayed
    package), otherwise 400.
-5. Run `Db::apply_update` (one transaction; see [§8.1](#81-applying-an-update)).
+5. Run `Db::apply_update` (one transaction; see [§9.1](#91-applying-an-update)).
 
 ### `get_manifest`
 Returns the latest manifest, or `?version=N`. Agents fetch the intermediate versions to verify
@@ -229,7 +230,242 @@ are harmless.
 
 ---
 
-## 6. Storage
+## 6. Wire format
+
+This section is enough to write a compatible client in another language. Byte sizes below were
+measured on a running server.
+
+### 6.1 General rules
+
+| Aspect | Rule |
+|---|---|
+| Transport | HTTP/1.1 (TLS terminated by a proxy in front of the server) |
+| Bodies | UTF-8 JSON. Requests with a body send `content-type: application/json` |
+| Responses | JSON. Exceptions: `GET /v1/health` returns plain `ok`, and `204` responses have no body |
+| Byte fields | standard base64 **with padding** (RFC 4648 §4), never hex. The one exception is `blob_id`, which is 32 lowercase hex characters |
+| Integers | JSON numbers (unsigned 64-bit). Times are unix seconds (UTC) |
+| Identifiers | machine ids and group names match `[a-z0-9][a-z0-9._-]{0,63}` |
+| Field order | irrelevant in JSON; signatures cover the canonical encoding ([§6.4](#64-signed-bytes)), never JSON text |
+| Unknown fields | ignored when parsing |
+| Errors | `{"error": "<message>"}` with the status codes in [§10](#10-error-handling) |
+
+### 6.2 Field encodings and sizes
+
+| Field | Raw bytes | Base64 chars | Content |
+|---|---|---|---|
+| `ed25519_pk` | 32 | 44 | Ed25519 public key |
+| `umbral_pk`, `gpk`, `root_umbral_verifying_pk` | 33 | 44 | compressed secp256k1 point (SEC1) |
+| `prev_hash`, `kfrag_bundle_hash`, `payload_sha256` | 32 | 44 | SHA-256 digest |
+| `root_sig`, `sender_sig`, `sig` | 64 | 88 | Ed25519 signature |
+| `nonce` (blob) | 12 | 16 | AES-GCM nonce |
+| `capsule` | 105 | 140 | Umbral `Capsule` |
+| `enc_dek` | 72 | 96 | the 32-byte DEK under Umbral's built-in encryption (32 + 24-byte nonce + 16-byte tag) |
+| `kfrag` | 310 | 416 | Umbral `KeyFrag` |
+| `cfrag` | 381 | 508 | Umbral `CapsuleFrag`, including its proof of correct re-encryption |
+| `payload` | plaintext + 16 | – | AES-256-GCM ciphertext followed by its 16-byte tag |
+
+Umbral objects (`capsule`, `kfrag`, `cfrag`) use the `umbral-pre` default MessagePack
+serialization, and those bytes are then base64-encoded. Public keys use the compressed 33-byte
+form, not MessagePack.
+
+### 6.3 Request authentication headers
+
+Every endpoint except `/v1/health` and `/v1/admin/update` requires these headers:
+
+```http
+POST /v1/blobs HTTP/1.1
+content-type: application/json
+x-cl-machine: m1
+x-cl-ts: 1797379838
+x-cl-nonce: d1ff45e7a09d6f74368e6d678ed2b52c
+x-cl-sig: gvk8DibRj8g4BX0gkFXU5n8tIQdZps6Rgh5q5OwndIQR2qSU6TnqizWPPrubiZZsnVy/PBwSTldPZ+HUCx41Cg==
+
+{ …blob JSON… }
+```
+
+| Header | Format |
+|---|---|
+| `x-cl-machine` | machine id |
+| `x-cl-ts` | decimal unix seconds; must be within ±300 s of the server clock |
+| `x-cl-nonce` | 32 hex characters (16 random bytes), unique per request |
+| `x-cl-sig` | base64 Ed25519 signature over the request's signing bytes ([§6.4](#64-signed-bytes)) |
+
+`GET` requests have an empty body, so the body hash is `SHA-256("")`.
+
+### 6.4 Signed bytes
+
+All signed or hashed data uses the canonical encoding `Enc` from `cipherloop-core`. Each field is
+written as a 4-byte big-endian length followed by the bytes. A `u64` is written as 8 big-endian
+bytes, so with its prefix it takes 12 bytes. A `bool` is one byte, `0x00` or `0x01`. The first
+field is always the domain tag.
+
+```text
+Enc(tag, f1, f2, …) = len(tag) ‖ tag ‖ len(f1) ‖ f1 ‖ len(f2) ‖ f2 ‖ …      (len = u32 big-endian)
+```
+
+| What | Signed or hashed bytes |
+|---|---|
+| Request (`x-cl-sig`) | `Enc("cipherloop/v1/req", METHOD, path_and_query, SHA-256(body), u64 ts, nonce)`. `METHOD` is upper-case; `path_and_query` is exactly as sent, for example `/v1/manifest?version=3` |
+| Blob (`sender_sig`) | `Enc("cipherloop/v1/blob", blob_id, group, sender_id, capsule, enc_dek, nonce, payload_sha256)` |
+| Payload AAD | `Enc("cipherloop/v1/payload", blob_id, group, sender_id)` |
+| Leave (`sig`) | `Enc("cipherloop/v1/leave", group, machine_id, u64 ts)` |
+| Enrollment (`sig`) | `Enc("cipherloop/v1/enroll", id, ed25519_pk, umbral_pk)` |
+| Manifest (`root_sig`; `hash` = SHA-256 of these bytes) | `Enc("cipherloop/v1/manifest", u64 version, prev_hash, u64 created_at, root_umbral_verifying_pk, u64 n_machines, {id, ed25519_pk, umbral_pk, bool active}…, u64 n_groups, {name, gpk, bool share_history, u64 n_members, member…}…, kfrag_bundle_hash)` |
+| `kfrag_bundle_hash` | `SHA-256(Enc("cipherloop/v1/kfrag-bundle", u64 n, {group, machine_id, kfrag}…))` |
+
+Strings are encoded as their UTF-8 bytes. Byte fields are the raw bytes, not base64.
+
+### 6.5 Endpoint messages
+
+The samples below are from the demo. Long base64 values are shortened to `…`.
+
+#### `POST /v1/admin/update`: `UpdatePackage`
+
+Request body (also the content of a `.clu` file written by `cipherloop-root export`):
+
+```json
+{
+  "manifest": {
+    "version": 4,
+    "prev_hash": "+OFS8se9RNLtE203EQ4b…=",
+    "created_at": 1797379838,
+    "root_umbral_verifying_pk": "A98xlovtViGZFizdPAgt…",
+    "machines": [
+      { "id": "m1", "ed25519_pk": "jlyjEJcUasEDQpOxYdfE…=", "umbral_pk": "Ax5TpaF9XNLvo+RR6JZx…", "status": "active" },
+      { "id": "m3", "ed25519_pk": "…", "umbral_pk": "…", "status": "active" }
+    ],
+    "groups": [
+      { "name": "finance", "gpk": "A9g9UZU+ow3YwNVhNp2J…", "share_history": false, "members": ["m2", "m4"] },
+      { "name": "ops",     "gpk": "AoXCu7YhubVYIyC40gp0…", "share_history": true,  "members": ["m1", "m2", "m4"] }
+    ],
+    "kfrag_bundle_hash": "iGhM46BPNbPadCPLtzly…=",
+    "root_sig": "4/fQmy4ol0/VnJ4DF/lP…=="
+  },
+  "kfrags": [
+    { "group": "ops", "machine_id": "m4", "kfrag": "lZHEIQMHk5DQ++Ig/DSq…" }
+  ]
+}
+```
+
+| Field | Notes |
+|---|---|
+| `machines` | sorted by `id`; `status` is `"active"` or `"revoked"`. Revoked machines stay listed |
+| `groups` | sorted by `name`; `members` sorted and unique |
+| `kfrags` | sorted by `(group, machine_id)`. It must contain exactly the memberships that are new compared with the previous manifest, and an empty list `[]` when there are none |
+
+Response `200`:
+
+```json
+{ "version": 4 }
+```
+
+#### `GET /v1/manifest[?version=N]`: `Manifest`
+
+The response is the `manifest` object shown above. Without `version`, it's the latest one.
+
+#### `POST /v1/blobs`: `Blob`
+
+Request body:
+
+```json
+{
+  "blob_id": "df43c02158c6fadcd8cbed5751e89600",
+  "group": "ops",
+  "sender_id": "m1",
+  "capsule": "k8QhAy3bCKJ5hHw1iuPi…",
+  "enc_dek": "VFxlXNFvUQtSBfr4jjzh…",
+  "nonce": "xqoTKp81300KmnyV",
+  "payload": "YQxJqWsttLBgEzCgSzo/…",
+  "payload_sha256": "kGQh53rZR6PjloanceW1…=",
+  "sender_sig": "F+yZ7o7IUu+PcSC/hTrd…=="
+}
+```
+
+| Rule | Error |
+|---|---|
+| `sender_id` must equal `x-cl-machine` | 403 |
+| `blob_id` must be 32 lowercase hex characters and not used before | 400 / 409 |
+| `payload_sha256 == SHA-256(payload)`, and `sender_sig` must verify | 400 |
+| decoded `payload` must be at most `max_payload` (64 MiB by default) | 413 |
+| the caller must be an active member of `group` | 403 |
+
+Response `201`:
+
+```json
+{ "blob_id": "df43c02158c6fadcd8cbed5751e89600", "seq": 1 }
+```
+
+#### `GET /v1/blobs/{blob_id}`: `GetBlobResponse`
+
+```json
+{
+  "blob": { "blob_id": "df43c021…", "group": "ops", "sender_id": "m1", "capsule": "…", "enc_dek": "…",
+            "nonce": "…", "payload": "…", "payload_sha256": "…", "sender_sig": "…" },
+  "seq": 1,
+  "stored_at": 1797379825,
+  "cfrag": "…(508 base64 chars)…"
+}
+```
+
+- `blob` is byte-for-byte what the sender uploaded.
+- `cfrag` is freshly computed for the caller on every request, from the caller's kfrag. It's
+  useless to anyone else.
+
+#### `GET /v1/groups/{group}/blobs?after=<seq>&limit=<n>`: `[BlobMeta]`
+
+```json
+[
+  { "blob_id": "df43c02158c6fadcd8cbed5751e89600", "group": "ops", "sender_id": "m1",
+    "seq": 1, "stored_at": 1797379825, "size": 57 }
+]
+```
+
+- `size` is the encrypted payload length in bytes.
+- Results are ordered by `seq`.
+- `after` defaults to `0`; `limit` defaults to `100` and is clamped to 1–1000.
+- To page, pass the last `seq` as `after`.
+
+#### `POST /v1/groups/{group}/leave`: `LeaveRequest`
+
+Request body:
+
+```json
+{ "group": "finance", "machine_id": "m2", "ts": 1797379838, "sig": "coc6MayWDrIdqhgd+Dhn…==" }
+```
+
+`machine_id` must equal `x-cl-machine`, and `group` must equal the path segment. `ts` must be
+within ±300 s of the server clock. Response: `204` with no body.
+
+#### `GET /v1/leaves`: `[LeaveRequest]`
+
+A JSON array of the `LeaveRequest` objects above, oldest first. `cipherloop-root group
+apply-leaves` reads this file unchanged.
+
+#### Error response (any endpoint)
+
+```json
+{ "error": "not a member of this group" }
+```
+
+### 6.6 Files exchanged offline
+
+| File | Produced by | Format |
+|---|---|---|
+| `root.pub` | `cipherloop-root init` | 64 hex characters (the Ed25519 root public key) and a newline |
+| `update-vN.clu` | `cipherloop-root export` | `UpdatePackage` JSON (the same as the `admin/update` body) |
+| `enroll-<id>.req` | `cipherloop-agent init` | `{"id", "ed25519_pk", "umbral_pk", "sig"}` (see §6.4 for the signed bytes) |
+| `leaves.json` | `cipherloop-agent leaves` | `[LeaveRequest]` |
+| `blobs.clx` | `cipherloop-server export` | `{"exported_at": <unix>, "blobs": [Blob, …]}` |
+
+### 6.7 Body size
+
+The server rejects request bodies larger than `max_payload / 3 × 4 + 1 MiB`. Base64 makes a
+payload about a third larger, and the extra MiB covers the rest of the JSON. That's 86 MiB with
+the 64 MiB default.
+
+---
+
+## 7. Storage
 
 ### Connection settings (`Db::init`)
 
@@ -287,7 +523,7 @@ The index `blobs_by_group (grp, seq)` serves listing and the history filter. Blo
 
 ---
 
-## 7. Membership lifecycle
+## 8. Membership lifecycle
 
 The server keeps its own membership state because a member can **leave** before the root
 publishes the change, and because the history rule needs to know when each membership started.
@@ -316,9 +552,9 @@ stateDiagram-v2
 
 ---
 
-## 8. Key flows
+## 9. Key flows
 
-### 8.1 Applying an update
+### 9.1 Applying an update
 
 ```mermaid
 sequenceDiagram
@@ -347,7 +583,7 @@ sequenceDiagram
 The transaction is all or nothing. A crash before `COMMIT` leaves the previous state intact,
 and the package can simply be uploaded again.
 
-### 8.2 Put
+### 9.2 Put
 
 ```mermaid
 sequenceDiagram
@@ -362,7 +598,7 @@ sequenceDiagram
   S-->>M2: 201 {blob_id, seq}
 ```
 
-### 8.3 Get (proxy re-encryption)
+### 9.3 Get (proxy re-encryption)
 
 ```mermaid
 sequenceDiagram
@@ -382,19 +618,19 @@ sequenceDiagram
 The server never decrypts. The cfrag is useful only to the holder of M5's Umbral secret key, and
 M5 verifies it before using it.
 
-### 8.4 Leave
+### 9.4 Leave
 
 `POST /v1/groups/{g}/leave` deletes the kfrag at once, so the leaver is denied immediately. The
 signed request is kept for the root (`GET /v1/leaves`). The root later publishes a manifest
 without the member, which moves the state from `left` to `removed`.
 
-### 8.5 Remove or revoke
+### 9.5 Remove or revoke
 
 The root publishes a manifest without the member. `apply_update` deletes the kfrag and marks the
 membership `removed`. With `machine revoke`, the machine's status also becomes `revoked`, so
 `authenticate` rejects every request it makes.
 
-### 8.6 Export for disaster recovery
+### 9.6 Export for disaster recovery
 
 `cipherloop-server export` opens the database, reads blobs filtered by `--group`, `--since`
 (unix time) and `--ids`, and writes a `BlobExport` JSON file. It includes **no kfrags and no
@@ -402,7 +638,7 @@ keys**. The root decrypts the export offline with the group secret keys.
 
 ---
 
-## 9. Error handling
+## 10. Error handling
 
 All errors are returned as JSON `{"error": "<message>"}`.
 
@@ -418,7 +654,7 @@ All errors are returned as JSON `{"error": "<message>"}`.
 
 ---
 
-## 10. Operator CLI and configuration
+## 11. Operator CLI and configuration
 
 ```text
 cipherloop-server serve  --bind <addr>     (env CIPHERLOOP_BIND, default 127.0.0.1:8443)
@@ -433,11 +669,11 @@ cipherloop-server export --db <path> [--group g] [--since unix_ts] [--ids id...]
 - **Logging** uses `tracing` with `RUST_LOG`-style filters (default `info`). It logs applied
   updates (version, kfrag count) and leaves. It never logs payloads or keys.
 - **Deployment:** run behind a TLS-terminating reverse proxy. Back up the SQLite file, and
-  encrypt and expire those backups (see [§11](#11-security-properties)).
+  encrypt and expire those backups (see [§12](#12-security-properties)).
 
 ---
 
-## 11. Security properties
+## 12. Security properties
 
 | Threat | Outcome |
 |---|---|
@@ -467,7 +703,7 @@ what.
 
 ---
 
-## 12. Limits and trade-offs
+## 13. Limits and trade-offs
 
 | Choice | Why | When to revisit |
 |---|---|---|
@@ -482,7 +718,7 @@ what.
 
 ---
 
-## 13. Tests
+## 14. Tests
 
 Server behaviour is exercised end to end in `crates/cipherloop-agent/tests/e2e.rs`, which starts
 `router()` in-process on a random port with a temporary SQLite file.
