@@ -16,8 +16,9 @@ End-to-end encrypted key management and distribution for groups of machines.
 
 See [`docs/spec.md`](docs/spec.md) for the protocol, formats and security model,
 [`docs/core-architecture.md`](docs/core-architecture.md) for a detailed walk through the core crate
-and a glossary of terms, and [`docs/server-architecture.md`](docs/server-architecture.md) for the
-server's internals.
+and a glossary of terms, [`docs/server-architecture.md`](docs/server-architecture.md) for the
+server's internals, and [`docs/agent-architecture.md`](docs/agent-architecture.md) for the machine
+agent.
 
 ## Layout
 
