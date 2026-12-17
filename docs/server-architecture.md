@@ -5,7 +5,7 @@ published by the root, and acts as the **proxy** in proxy re-encryption: when a 
 blob, the server converts the blob's capsule into a cfrag that only that member can use.
 
 **The server holds no secret keys.**
-- Its database, memory and logs contain only public keys, kfrags (which can't decrypt),
+- Its databases, memory and logs contain only public keys, kfrags (which can't decrypt),
   capsules and ciphertexts.
 - Stealing the whole server reveals no plaintext.
 
@@ -80,8 +80,8 @@ flowchart TB
 
 | File | Contents |
 |---|---|
-| `src/main.rs` | the CLI binary: `serve` (starts axum) and `export` (writes a `BlobExport` file); `read_root_pub` |
-| `src/lib.rs` | `Config`, `AppState`, `router()`, `export_blobs()`, error type, `authenticate()`, all HTTP handlers |
+| `src/main.rs` | the CLI binary: `serve` (starts axum), `info`, `export` (writes a `BlobExport` file), `leaves`, `import-kfrags`; `read_root_pub` |
+| `src/lib.rs` | `Config`, `AppState`, `router()`, `export_blobs()`, `export_leaves()`, `db_info()`, `import_kfrags()`, error type, `authenticate()`, all HTTP handlers |
 | `src/db.rs` | `Db` (SQLite wrapper): schema, `apply_update`, lookups, blob insert, read and list, `leave`, `use_nonce` |
 
 The library/binary split lets the end-to-end tests start the real router in-process
@@ -164,7 +164,7 @@ but only a correctly signed one is applied.
 | Method & path | Auth | Handler | Success | Errors |
 |---|---|---|---|---|
 | `GET /v1/health` | none | inline | 200 `ok` | – |
-| `POST /v1/admin/update` | root signature | `admin_update` | 200 `{version}` | 400 invalid package; 409 version ≤ current |
+| `POST /v1/admin/update` | root signature | `admin_update` | 200 `{version}` (also for re-uploading the current package) | 400 invalid package; 409 older than current |
 | `GET /v1/me` | machine | `get_me` | 200 `{machine_id, groups: [{group_cert, membership_cert}]}` (own groups only) | 401 |
 | `POST /v1/blobs` | machine | `put_blob` | 201 `{blob_id, seq}` | 400 bad blob, id or certificate; 401; 403 wrong sender, mismatched certificate or not a member; 409 id already exists in the group; 413 too large |
 | `GET /v1/groups/{g}/blobs/{*id}` | machine | `get_blob` | 200 `{blob, seq, stored_at, cfrag}` | 401; 404 missing, not a member, history-blocked or no kfrag |
@@ -178,7 +178,11 @@ but only a correctly signed one is applied.
    hash, exact coverage of new memberships, and every kfrag.
 4. On failure, return 409 if the version isn't newer than the current one (a stale or replayed
    package), otherwise 400.
-5. Run `Db::apply_update` (one transaction; see [§9.1](#91-applying-an-update)).
+5. Run `Db::apply_update` (see [§9.1](#91-applying-an-update)).
+
+**Re-uploading the current package** (same version and hash) is accepted. It's verified against
+the previous manifest, and only its kfrag step is re-run, so a crash between committing the
+membership state and storing the kfrags can be completed.
 
 ### `get_me`
 Returns the caller's **own** active memberships, each as a `GroupCert` plus the caller's
@@ -226,8 +230,8 @@ probe which blob ids exist.
 2. Parse the `LeaveRequest`. It must name the caller and the path's group, be within the skew
    window, and carry a valid signature.
 3. The caller must be an active member.
-4. Run `Db::leave`: delete the kfrag, set the state to `left`, and store the request, all in one
-   transaction.
+4. Run `Db::leave`: delete the kfrag first, then set the state to `left` and store the request
+   in one transaction.
 
 ### Leave export (operator CLI, not HTTP)
 `cipherloop-server leaves --out leaves.json` writes every stored leave request, oldest first. An
@@ -323,6 +327,7 @@ Enc(tag, f1, f2, …) = len(tag) ‖ tag ‖ len(f1) ‖ f1 ‖ len(f2) ‖ f2 �
 | Enrollment (`sig`) | `Enc("cipherloop/v1/enroll", id, ed25519_pk, umbral_pk)` |
 | Manifest (`root_sig`; `hash` = SHA-256 of these bytes) | `Enc("cipherloop/v1/manifest", u64 version, prev_hash, u64 created_at, root_umbral_verifying_pk, u64 n_machines, {id, ed25519_pk, umbral_pk, bool active}…, u64 n_groups, {name, u64 gversion, gpk, bool share_history, u64 n_members, member…}…, kfrag_bundle_hash, cert_bundle_hash)` |
 | `kfrag_bundle_hash` | `SHA-256(Enc("cipherloop/v1/kfrag-bundle", u64 n, {group, machine_id, kfrag}…))` |
+| Kfrag reissue (`root_sig`) | `Enc("cipherloop/v1/kfrag-reissue", u64 manifest_version, manifest_hash, kfrag_bundle_hash(kfrags))` |
 | `cert_bundle_hash` | `SHA-256(Enc("cipherloop/v1/cert-bundle", u64 n, {SHA-256(group cert), root_sig}…, u64 m, {SHA-256(membership cert), root_sig}…))` |
 
 Strings are encoded as their UTF-8 bytes. Byte fields are the raw bytes, not base64.
@@ -500,7 +505,25 @@ within ±300 s of the server clock. Response: `204` with no body.
 | `update-vN.clu` | `cipherloop-root export` | `UpdatePackage` JSON (the same as the `admin/update` body) |
 | `enroll-<id>.req` | `cipherloop-agent init` | `{"id", "ed25519_pk", "umbral_pk", "sig"}` (see §6.4 for the signed bytes) |
 | `leaves.json` | `cipherloop-server leaves` | `[LeaveRequest]`, oldest first |
+| `reissue.clk` | `cipherloop-root reissue-kfrags` | `KfragReissue` JSON, read by `cipherloop-server import-kfrags` (see below) |
 | `blobs.clx` | `cipherloop-server export` | `{"exported_at": <unix>, "blobs": [Blob, …]}` |
+
+`reissue.clk` example:
+
+```json
+{
+  "manifest_version": 7,
+  "manifest_hash": "Qx2c0b6r1mJd7tYvA3nK…=",
+  "kfrags": [
+    { "group": "ops", "machine_id": "m1", "kfrag": "lZHEIQMHk5DQ++Ig/DSq…" },
+    { "group": "ops", "machine_id": "m2", "kfrag": "lZHEIQPa8Hb0YtqR2wLc…" }
+  ],
+  "root_sig": "c1Fk2vX9…=="
+}
+```
+
+`kfrags` covers exactly the memberships of manifest `manifest_version`, sorted by
+`(group, machine_id)`.
 
 ### 6.7 Body size
 
@@ -512,17 +535,43 @@ the 64 MiB default.
 
 ## 7. Storage
 
-The server uses two SQLite files:
+The server uses three SQLite files:
 
 | File | Contents | Backed up |
 |---|---|---|
-| `server.db` (`--db`) | everything durable: manifests, machines, groups, memberships, kfrags, blobs, certificates, leaves | yes, with Litestream (see [`backup.md`](backup.md)) |
+| `server.db` (`--db`) | blobs and all non-secret state: manifests, machines, groups, memberships, certificates, leaves | yes, with Litestream (see [`backup.md`](backup.md)) |
+| `<stem>-kfrags.db` (`--kfrag-db`) | kfrags (one per active membership) | **no**: secret-equivalent; reissued by the root after a loss |
 | `<stem>-nonces.db` (`--nonce-db`) | recent request nonces only | no: ephemeral, written on every request |
 
-Serving instances open both (`Db::open_for_serving`). Offline commands (`export`, `leaves`,
-`info`) open only `server.db` (`Db::open`).
+Serving instances open all three (`Db::open_for_serving`). Offline commands (`export`,
+`leaves`) open only `server.db`; `info` also reads the kfrag database if it exists.
 
-### Connection settings (both files)
+**Serving lock.** `serve` holds an exclusive lock on `<stem>.lock` next to `server.db` for as
+long as it runs. `import-kfrags` takes the same lock, so it refuses to run while the server is
+serving, and two servers can't share one database. Without it, an import could store a kfrag
+for a member the running server removes or lets leave at the same moment.
+
+### Importing reissued kfrags (`import-kfrags`)
+After the kfrag database is lost (for example after a restore), the root signs fresh kfrags
+for its latest manifest (`cipherloop-root reissue-kfrags`). With the server stopped, the
+operator runs `cipherloop-server import-kfrags reissue.clk` on the server host, which:
+1. takes the serving lock (fails if the server is running);
+2. requires the reissue to be for the server's **current** manifest version, with a hint either
+   to re-run the reissue (older) or to upload the missing update packages first (newer);
+3. runs `KfragReissue::verify`: root signature, manifest hash, exact coverage, every kfrag;
+4. stores kfrags **only for memberships active on this server**. A member who left (server-side
+   state the root may not know yet) is skipped. It prints how many were stored and skipped.
+
+**Cross-file ordering.** SQLite can't commit atomically across WAL databases, so kfrag writes are
+ordered to fail safe:
+- **Removal or leave:** the kfrag is deleted before the membership changes.
+- **New membership:** the membership is committed before the kfrag is stored.
+- **Startup:** kfrags without an active membership are deleted. A legacy `kfrags` table found
+  in `server.db` is moved to the kfrag database and dropped.
+
+A crash can only leave an active member without a kfrag, never a removed member with one.
+
+### Connection settings (all files)
 
 | Setting | Why |
 |---|---|
@@ -530,7 +579,7 @@ Serving instances open both (`Db::open_for_serving`). Offline commands (`export`
 | `PRAGMA secure_delete = ON` | SQLite overwrites deleted content with zeros, so a removed member's kfrag doesn't survive in free pages |
 | `PRAGMA journal_mode = WAL` | write-ahead log: readers don't block writers; good durability |
 | `PRAGMA synchronous = FULL` | fsync on commit; committed changes survive power loss |
-| `wal_checkpoint(TRUNCATE)` on `server.db` after `apply_update` and `leave` (skipped with `--litestream`, where Litestream owns checkpointing) | moves changes into the main file and truncates the WAL, so a deleted kfrag doesn't linger in the log |
+| `wal_checkpoint(TRUNCATE)` on the kfrag database after every kfrag delete or insert, and on `server.db` after `apply_update` and `leave` (the latter skipped with `--litestream`, where Litestream owns checkpointing) | moves changes into the main file and truncates the WAL, so a deleted kfrag doesn't linger in the log |
 
 ### Schema
 
@@ -560,7 +609,7 @@ erDiagram
 | `machines` | machine id, keys and `active`/`revoked` status (a copy of the manifest) | `apply_update` | `authenticate` |
 | `groups` | group name, `gpk`, `share_history` | `apply_update` | `get_blob`, `list_blobs` |
 | `memberships` | server-side membership state and `access_from_seq` | `apply_update`, `leave` | every authorization check |
-| `kfrags` | one re-encryption key per **active** (group, machine) | `apply_update` (insert/delete), `leave` (delete) | `get_blob` |
+| `kfrags` (in the kfrag database) | one re-encryption key per **active** (group, machine) | `apply_update` (insert/delete), `leave` (delete), `import-kfrags` (offline), startup reconciliation | `get_blob` |
 | `group_certs` | the latest root-signed `GroupCert` per group | `apply_update` | `get_me` |
 | `membership_certs` | the root-signed `MembershipCert` per (group, machine). Kept after removal | `apply_update` | `get_me` |
 | `blobs` | encrypted blobs (see below) | `put_blob` | `get_blob`, `list_blobs`, `export` |
@@ -622,29 +671,26 @@ stateDiagram-v2
 sequenceDiagram
   participant Admin
   participant H as admin_update
-  participant DB as Db (transaction)
+  participant K as kfrag database
+  participant DB as server.db
   Admin->>H: POST UpdatePackage
   H->>H: UpdatePackage::verify(root_pk, current)
-  H->>DB: BEGIN
-  DB->>DB: insert manifest
-  DB->>DB: upsert machines (status) and groups (share_history)
-  DB->>DB: replace group certs, insert membership certs
-  loop each membership in the manifest
-    alt kfrag in bundle
-      DB->>DB: store kfrag, state = active, access_from_seq = next seq (or keep if already active)
-    else no kfrag
-      DB->>DB: must already be active or left (else abort)
-    end
-  end
-  loop each non-removed server membership missing from the manifest
-    DB->>DB: DELETE kfrag, state = removed
-  end
-  DB->>DB: COMMIT, then wal_checkpoint(TRUNCATE)
+  H->>H: validate: every membership without a kfrag in the bundle is already active or left
+  H->>K: 1. DELETE kfrags of memberships missing from the manifest; checkpoint
+  H->>DB: 2. BEGIN
+  DB->>DB: insert manifest; upsert machines and groups; group and membership certs
+  DB->>DB: memberships with a bundled kfrag: state = active, access_from_seq = next seq (or keep)
+  DB->>DB: memberships missing from the manifest: state = removed
+  DB->>DB: COMMIT, then wal_checkpoint(TRUNCATE) unless --litestream
+  H->>K: 3. INSERT bundled kfrags (active memberships only); checkpoint
   H-->>Admin: {version}
 ```
 
-The transaction is all or nothing. A crash before `COMMIT` leaves the previous state intact,
-and the package can simply be uploaded again.
+Each step is atomic within its file:
+- **Crash after step 1:** removed members already lost access, and the package can be
+  re-uploaded as a new version.
+- **Crash after step 2:** new members have no kfrag yet. Re-uploading the same (now current)
+  package completes step 3.
 
 ### 9.2 Put
 
@@ -683,7 +729,7 @@ M5 verifies it before using it.
 
 ### 9.4 Leave
 
-`POST /v1/groups/{g}/leave` deletes the kfrag at once, so the leaver is denied immediately. The
+`POST /v1/groups/{g}/leave` deletes the kfrag at once (before the membership changes), so the leaver is denied immediately. The
 signed request is kept for the root (`cipherloop-server leaves`). The root later publishes a manifest
 without the member, which moves the state from `left` to `removed`.
 
@@ -724,11 +770,14 @@ cipherloop-server serve  --bind <addr>     (env CIPHERLOOP_BIND, default 127.0.0
                          --db <path>       (env CIPHERLOOP_DB,   default cipherloop.db)
                          --root-pub <file> (env CIPHERLOOP_ROOT_PUB, hex Ed25519 root public key)
                          --max-payload-mib <n> (default 64)
+                         --kfrag-db <path> (env CIPHERLOOP_KFRAG_DB, default <db stem>-kfrags.db)
                          --nonce-db <path> (env CIPHERLOOP_NONCE_DB, default <db stem>-nonces.db)
                          --litestream      (env CIPHERLOOP_LITESTREAM; Litestream owns WAL checkpoints)
-cipherloop-server info   --db <path>       (manifest version, groups, active memberships, blobs)
+cipherloop-server info   --db <path> [--kfrag-db <path>]  (manifest version, counts, kfrags, missing kfrags)
 cipherloop-server export --db <path> [--group g] [--since unix_ts] [--ids id...] --out <file>
 cipherloop-server leaves --db <path> --out <file>     (member-signed leave requests for the root)
+cipherloop-server import-kfrags <reissue.clk> --db <path> --root-pub <file> [--kfrag-db <path>]
+                                                      (server stopped; root-reissued kfrags)
 ```
 
 - **`root.pub`** is the file written by `cipherloop-root init`. Pinning it is the server's only
@@ -764,10 +813,9 @@ cipherloop-server leaves --db <path> --out <file>     (member-signed leave reque
 - Availability.
 - Not handing a member's kfrag to someone who also holds that member's key.
 
-**Backups:** a backup taken before a removal still contains that member's kfrag. With continuous
-replication (Litestream) this holds for the whole retention window, and a removed member who
-obtains such a backup can decrypt every blob in it. Keep retention short, and encrypt and
-restrict the backups (see [`backup.md`](backup.md)).
+**Backups:** only `server.db` is backed up, and it contains no kfrags, so a backup can't
+decrypt anything, even together with a removed member's key. Never back up the kfrag database.
+After a loss of it, the root reissues kfrags for current members (see [`backup.md`](backup.md)).
 
 **Metadata visible to the server:** group names, machine ids, blob sizes, timing, and who reads
 what.
@@ -806,5 +854,6 @@ Server behaviour is exercised end to end in `crates/cipherloop-agent/tests/e2e/`
 | Stale or tampered packages | 409 for a stale version; 400 for a tampered manifest; a server holding only older packages is rejected by agents (per-group rollback) |
 | `request_authentication` test | skew rejection, nonce replay rejection, missing headers, unknown machine |
 | Export | `export_blobs` feeds root recovery; recovery from a raw database copy |
-| Storage split | `server.db` holds no nonces; replay protection works through the nonce database; the WAL is truncated after a removal by default and left to Litestream with `--litestream`; `info` reports version and counts |
-| Litestream (`scripts/litestream-check.sh`) | real replication under concurrent writes, restore, root recovery and serving from the restored database |
+| Storage split | `server.db` never contains kfrag bytes or nonces; replay protection works through the nonce database; the WAL is truncated after a removal by default and left to Litestream with `--litestream`; `info` reports kfrag counts |
+| kfrag recovery | a root reissue restores current members only (removed and left members get nothing); an older, forged or unsigned reissue is refused; `import-kfrags` refuses while the server runs; re-uploading the current package completes a failed kfrag step |
+| Litestream (`scripts/litestream-check.sh`) | real replication under concurrent writes, restore, root recovery, and serving from the restored database after a kfrag reissue |

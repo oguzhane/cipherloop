@@ -1,16 +1,16 @@
 # Litestream (v0.5.x) configuration for the cipherloop server. See docs/backup.md.
 #
-# Run the server with `--litestream` so it leaves WAL checkpointing to Litestream, e.g.:
+# Run the server with `--litestream` so it leaves WAL checkpointing of server.db to Litestream:
 #   cipherloop-server serve --db /var/lib/cipherloop/server.db --root-pub root.pub --litestream
 #
-# Only server.db is replicated. The local replay-protection database
-# (/var/lib/cipherloop/server-nonces.db) must NOT be listed here.
+# Only server.db (blobs and non-secret state) is replicated. NEVER add the local-only files:
+#   /var/lib/cipherloop/server-kfrags.db   re-encryption keys
+#   /var/lib/cipherloop/server-nonces.db   replay protection
+# After a restore, the root reissues kfrags (`cipherloop-root reissue-kfrags`).
 #
-# SECURITY: server.db contains kfrags. Replica history therefore keeps the kfrags of removed
-# members for the retention window, and because group keys never change, a removed member who
-# obtains a backup can decrypt every blob in it. Keep retention short, use a private bucket with
-# server-side encryption (Litestream v0.5 has no built-in encryption) and least-privilege
-# credentials.
+# Backups contain ciphertext and metadata (group names, machine ids, sizes, timing): use a
+# private bucket with server-side encryption (Litestream v0.5 has no built-in encryption) and
+# least-privilege credentials.
 
 dbs:
   - path: /var/lib/cipherloop/server.db
@@ -18,10 +18,3 @@ dbs:
       url: s3://${CIPHERLOOP_BACKUP_BUCKET}/cipherloop/server.db
       # Local test replica instead of S3:
       # url: file:///var/backups/cipherloop/server.db
-
-# Point-in-time history kept in the replica. Shorter retention means removed members' kfrags
-# disappear from backups sooner. Retention must not be shorter than the snapshot interval or
-# the longest compaction level (1h by default).
-snapshot:
-  interval: 1h
-  retention: 1h

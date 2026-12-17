@@ -1,46 +1,59 @@
 # Backups with Litestream
 
-The server keeps all durable state in one SQLite file, `server.db`.
+The server's durable, non-secret state lives in one SQLite file, `server.db`.
 [Litestream](https://litestream.io) can replicate it continuously to object storage (S3, GCS,
 Azure, SFTP or a local path) and restore it to any point in its retention window.
 
 **Summary:**
 - cipherloop is compatible with Litestream (tested with v0.5.21), provided you:
   - run the server with `--litestream`;
-  - replicate **only** `server.db`;
-  - accept, and mitigate, the kfrag risk described below.
-- Replay-protection nonces live in a separate local file that is never backed up.
+  - replicate **only** `server.db`.
+- Re-encryption keys (kfrags) and request nonces live in two separate, local-only databases
+  that are **never** backed up. A backup therefore can't be used to decrypt anything, even by a
+  removed member.
+- After a restore, the root reissues kfrags for current members.
 
-## What is backed up
+## The three databases
 
 | File | Contents | Back up? |
 |---|---|---|
-| `server.db` | blobs, manifests, group and membership certificates, memberships (including leaves and history boundaries), **kfrags** | **Yes**, via Litestream |
-| `server-nonces.db` (`--nonce-db`) | recent request nonces (15-minute replay window) | **No**: ephemeral and written on every request |
+| `server.db` (`--db`) | blobs, manifests, group and membership certificates, memberships (including leaves and history boundaries) | **Yes**, via Litestream |
+| `server-kfrags.db` (`--kfrag-db`) | kfrags: one re-encryption key per active membership | **No**: secret-equivalent, local only |
+| `server-nonces.db` (`--nonce-db`) | recent request nonces (15-minute replay window) | **No**: ephemeral, written on every request |
 
-Keeping nonces out of `server.db` also removes most of its write traffic: every authenticated
-request records a nonce, while only uploads and updates change `server.db`.
+Both local files default to siblings of `server.db` (`<stem>-kfrags.db`, `<stem>-nonces.db`).
+The server also holds an exclusive lock on `server.lock` while it runs. It isn't a database and
+needs no backup.
 
-## Accepted risk: kfrags in backups
+### Why kfrags are never backed up
 
-`server.db` contains the re-encryption keys (kfrags) of current members. When a member is
-removed, the server deletes its kfrag. Litestream, however, has already copied the pages that
-contained it, so **replica history holds removed members' kfrags until retention expires.**
+A kfrag lets the server convert a group's blobs for one member. If a backup contained kfrags,
+replica history would keep a **removed** member's kfrag for the whole retention window. The
+group public key never changes, so that member, given such a backup, could decrypt every blob in
+it, including blobs stored after the removal. Keeping kfrags out of the replicated file removes
+that risk entirely:
 
-The group public key never changes. So a removed member who obtains a backup from that window
-(its kfrag, plus blobs) can decrypt **every blob in the backup, including blobs stored after
-its removal.** A thief who has only the backup, without a removed member's secret key, still
-learns nothing.
+| Someone obtains | Can decrypt |
+|---|---|
+| A backup of `server.db` | nothing: no kfrags, no secret keys |
+| A backup + a removed member's secret key | nothing: no kfrag for that member exists anywhere it can reach |
+| The live server (all three files) + a removed member's key | nothing: its kfrag was deleted (and overwritten) at removal |
 
-**Mitigations:**
-- **Short retention:** for example `snapshot.retention: 1h`. Old kfrags then disappear from
-  the replica soon after a removal.
-- **A private bucket with server-side encryption** (for example SSE-KMS). Litestream v0.5 has
-  no built-in encryption.
-- **Least-privilege credentials:** only the Litestream host writes, and only an operator role
-  reads.
-- **Rotation on removal:** future group key rotation (see the security model in `spec.md`)
-  would make old kfrags useless.
+Backups still hold ciphertext and metadata (group names, machine ids, sizes, timing), so keep
+the bucket private.
+
+### Consistency between the files
+
+SQLite can't commit atomically across WAL databases, so the server orders its writes to fail
+safe:
+
+- **Removal or leave:** the kfrag is deleted **before** the membership changes.
+- **New membership:** the membership is committed **before** the kfrag is stored.
+- **Startup:** any kfrag without an active membership is deleted.
+
+A crash can therefore only leave an active member without a kfrag (no access), never a removed
+member with one. Re-uploading the current update package completes the missing kfrag step: the
+server accepts a package with the same version and hash idempotently.
 
 ## Server settings
 
@@ -50,13 +63,16 @@ cipherloop-server serve --db /var/lib/cipherloop/server.db --root-pub root.pub -
 
 | Setting | Why |
 |---|---|
-| `busy_timeout = 5 s` (always on) | Litestream briefly locks the database while checkpointing. Without a busy timeout those writes fail immediately. Measured under Litestream 0.5.21 with a tight insert loop: **36% of writes failed** ("database is locked") with no timeout, **0%** with 5 s |
-| `--litestream` | Stops the server running its own `wal_checkpoint(TRUNCATE)` on `server.db` after updates and leaves. Litestream must own checkpointing: an application checkpoint is either blocked by Litestream's read lock or makes it miss WAL frames and take a full snapshot |
-| `--nonce-db PATH` | Location of the local nonce database. Defaults to `<db stem>-nonces.db` next to `server.db` |
+| `busy_timeout = 5 s` (always on, all three files) | Litestream briefly locks `server.db` while checkpointing. Without a busy timeout those writes fail immediately. Measured under Litestream 0.5.21 with a tight insert loop: **36% of writes failed** ("database is locked") with no timeout, **0%** with 5 s |
+| `--litestream` | Stops the server running its own `wal_checkpoint(TRUNCATE)` on `server.db`, so Litestream owns checkpointing. Otherwise an application checkpoint is blocked by Litestream's read lock or makes it miss WAL frames and take a full snapshot. The kfrag database is always checkpointed by the server, since it's never replicated |
+| `--kfrag-db PATH`, `--nonce-db PATH` | locations of the local-only databases |
 
-`secure_delete` stays on. Without `--litestream`, the server truncates the WAL after removals,
-so deleted kfrags leave the local disk immediately. With `--litestream`, they leave at
-Litestream's next checkpoint, but remain in replica history as described above.
+`secure_delete` is on for all three files. Deleted kfrags are overwritten in
+`server-kfrags.db` and its WAL is truncated right away.
+
+**Upgrading from a single-file layout:** if `server.db` still has a `kfrags` table, the server
+moves its rows into the kfrag database and drops the table on startup. Expire backups taken
+before the upgrade: they still contain kfrags.
 
 ## Litestream configuration
 
@@ -67,36 +83,49 @@ dbs:
   - path: /var/lib/cipherloop/server.db
     replica:
       url: s3://${CIPHERLOOP_BACKUP_BUCKET}/cipherloop/server.db
-snapshot:
-  interval: 1h
-  retention: 1h
 ```
 
-Don't list `server-nonces.db`.
+Never list `server-kfrags.db` or `server-nonces.db`.
 
 ## Restore runbook
 
 1. Stop the server.
-2. Restore:
+2. Restore the main database:
    `litestream restore -o /var/lib/cipherloop/server.db s3://<bucket>/cipherloop/server.db`.
    Add `-timestamp` for point-in-time restore.
-3. Start with an **empty** nonce database: delete the old `server-nonces.db` or let the server
-   create a new one. Losing nonces only reopens a replay window bounded by the ±5-minute
-   timestamp check.
-4. Run `cipherloop-server info --db /var/lib/cipherloop/server.db` and note `manifest_version`.
-5. Start the server and re-upload, **in order**, every update package newer than that version
+3. Local files:
+   - **Nonces:** start with an empty `server-nonces.db`. Losing nonces only reopens a replay
+     window bounded by the ±5-minute timestamp check.
+   - **Kfrags:** if `server-kfrags.db` survived, keep it. On startup the server deletes every
+     kfrag whose membership isn't active in the restored database. If it's gone, start with an
+     empty one.
+4. Start the server. Run `cipherloop-server info --db /var/lib/cipherloop/server.db` and note
+   `manifest_version`.
+5. Re-upload, **in order**, every update package newer than that version
    (`cipherloop-agent upload vN.clu --server …`).
-   - This re-applies removals made after the restore point, which deletes those kfrags again.
+   - This re-applies removals and additions made after the restore point.
    - Until it's done, agents that already saw newer group versions reject the server as a
      rollback.
-6. **Leaves made after the restore point are lost**, so those members are active again. Have
+6. **If kfrags were lost** (`info` shows `missing_kfrags` > 0):
+   1. On the air-gapped root, run `cipherloop-root reissue-kfrags --out reissue.clk`. This
+      produces fresh kfrags for every member of the latest manifest. Carry the file to the
+      server host.
+   2. Stop the server, then run
+      `cipherloop-server import-kfrags reissue.clk --db /var/lib/cipherloop/server.db --root-pub root.pub`.
+      It refuses to run while the server is serving.
+   3. Start the server again.
+
+   The server only stores kfrags for memberships that are active **on the server**, so members
+   who left (server-side state) get none. The reissue is bound to the exact current manifest
+   version and hash, so it can't be replayed after a later membership change.
+7. **Leaves made after the restore point are lost**, so those members are active again. Have
    them run `cipherloop-agent leave` again, or have the root remove them, before reopening.
-7. **Blobs uploaded after the restore point are lost.** Litestream replicates about every
+8. **Blobs uploaded after the restore point are lost.** Litestream replicates about every
    second, so this is roughly the last second of uploads. Senders must re-upload; their ids are
    free again.
 
-The root can also decrypt every blob straight from a restored file, with no server:
-`cipherloop-root recover --db restored/server.db --out recovered/`.
+The root can also decrypt every blob straight from a restored file, with no server and no
+kfrags: `cipherloop-root recover --db restored/server.db --out recovered/`.
 
 ## Verification
 
@@ -106,12 +135,22 @@ skips when Litestream isn't installed; CI installs a pinned version. It checks:
 - concurrent uploads from three machines while Litestream checkpoints every second: no write
   fails, and Litestream logs no errors;
 - removal (root) and leave (server-only state) take effect;
-- the replica contains no nonce database, and the restored `server.db` has no `nonces` table;
-- the restored database reports the right manifest version and blob count;
-- the root recovers every blob from it;
-- a server on the restored database serves current members, keeps removed and left members out,
-  and applies the next update package.
+- the replica contains neither local database, and the restored `server.db` has no `kfrags` or
+  `nonces` table;
+- the restored database reports the right manifest version and blob count, and the root
+  recovers every blob from it;
+- a server on the restored database has no kfrags (nobody can read) until the root's reissue
+  is imported. `import-kfrags` refuses while the server runs; with the server stopped it
+  stores the kfrags. Then the current member reads again, the member who left is skipped, the
+  removed member stays out, and the next update package applies.
 
 ```sh
 LITESTREAM=/path/to/litestream scripts/litestream-check.sh
 ```
+
+The end-to-end suite also covers this without Litestream (`storage.rs`):
+
+- the main database never contains kfrag bytes;
+- a reissue restores current members only;
+- an older, forged or unsigned reissue is refused, and so is an import while the server runs;
+- re-uploading the current package completes a failed kfrag step.

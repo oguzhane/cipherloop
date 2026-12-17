@@ -68,7 +68,7 @@ flowchart TB
 | `error` | `error.rs` | `Error` | all |
 | `encoding` | `encoding.rs` | `Enc`, `b64` (serde helper), `b64_encode`, `b64_decode` | everything that signs or hashes |
 | `crypto` | `crypto.rs` | `random_bytes`, `sha256`, `ed25519_*`, `umbral_*`, `to/from_umbral_bytes`, `generate_kfrag`, `verify_kfrag`, `reencrypt`, `aead_seal`, `aead_open`, re-exported key types | all |
-| `manifest` | `manifest.rs` | `MachineStatus`, `MachineEntry`, `GroupEntry`, `Manifest`, `KfragEntry`, `kfrag_bundle_hash`, `cert_bundle_hash`, `UpdatePackage`, `verify_chain` | root builds it, server applies it (machines never receive it) |
+| `manifest` | `manifest.rs` | `MachineStatus`, `MachineEntry`, `GroupEntry`, `Manifest`, `KfragEntry`, `kfrag_bundle_hash`, `cert_bundle_hash`, `UpdatePackage`, `KfragReissue`, `verify_chain` | root builds it, server applies it (machines never receive it) |
 | `cert` | `cert.rs` | `GroupCert`, `MembershipCert`, `MyGroup`, `MeResponse` | root issues them, server stores and serves them, agent verifies them |
 | `blob` | `blob.rs` | `Blob`, `GetBlobResponse`, `BlobMeta`, `BlobExport`, `valid_blob_id` | agent seals and opens, server validates, root recovers |
 | `request` | `request.rs` | `H_*` header names, `MAX_SKEW_SECS`, `NONCE_TTL_SECS`, `signing_bytes`, `sign`, `RequestAuth` | agent signs, server verifies |
@@ -218,6 +218,7 @@ arrays. Decoding checks the exact length.
 | `cipherloop/v1/manifest` | `Manifest::signing_bytes` |
 | `cipherloop/v1/kfrag-bundle` | `kfrag_bundle_hash` |
 | `cipherloop/v1/cert-bundle` | `cert_bundle_hash` |
+| `cipherloop/v1/kfrag-reissue` | `KfragReissue::signing_bytes` |
 | `cipherloop/v1/group-cert` | `GroupCert::signing_bytes` |
 | `cipherloop/v1/membership-cert` | `MembershipCert::signing_bytes` |
 | `cipherloop/v1/blob` | `Blob::signing_bytes` |
@@ -303,6 +304,24 @@ flowchart LR
 | `verify_link(root_pk, prev)` | all three above; without `prev`, only genesis is accepted |
 | `verify_chain(root_pk, prev, chain)` | `verify_link` for each manifest in turn, to check a sequence of versions |
 | `UpdatePackage::verify(root_pk, prev)` | `verify_link`; both bundle hashes match; lists are sorted and unique; kfrags and membership certificates cover **exactly** `memberships(new) − memberships(prev)`; group certificates cover exactly the new or changed groups; each kfrag verifies against the root signer, the group's `gpk` and the member's Umbral key; each certificate is root-signed and matches the manifest (gpk, gversion, root signer, machine key, `gversion_from`) |
+
+### Kfrag reissue
+
+```text
+KfragReissue { manifest_version, manifest_hash: [u8; 32], kfrags: [KfragEntry], root_sig }
+```
+
+The server keeps kfrags in a local database that is never backed up. If it's lost, the root
+signs fresh kfrags for **every** membership of its latest manifest (`RootState::reissue_kfrags`).
+
+`KfragReissue::verify(root_pk, manifest)` checks:
+- the root signature over `Enc("…/kfrag-reissue", version, manifest_hash, kfrag_bundle_hash)`;
+- that the reissue is bound to that exact manifest (version and hash);
+- sorted, exact coverage of its memberships;
+- every kfrag against the root signer, the group's `gpk` and the member's key.
+
+The binding prevents replaying an old reissue after a removal. The server additionally stores
+kfrags only for memberships it considers active.
 
 ### 6.1 Certificates for members (`cert`)
 

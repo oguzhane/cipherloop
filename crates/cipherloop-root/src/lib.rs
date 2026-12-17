@@ -22,7 +22,7 @@ use cipherloop_core::{
     enroll::EnrollRequest,
     leave::LeaveRequest,
     manifest::{
-        GroupEntry, KfragEntry, MachineEntry, MachineStatus, Manifest, UpdatePackage,
+        GroupEntry, KfragEntry, KfragReissue, MachineEntry, MachineStatus, Manifest, UpdatePackage,
         cert_bundle_hash, kfrag_bundle_hash,
     },
     sealed::{self, KdfParams, SealedFile},
@@ -298,6 +298,35 @@ impl RootState {
         };
         let next = self.build_manifest()?;
         Ok(next.machines != cur.machines || next.groups != cur.groups)
+    }
+
+    /// Fresh kfrags for every membership of the last exported manifest, for a server whose
+    /// local kfrag database was lost. Does not change the root state or the manifest version.
+    pub fn reissue_kfrags(&self) -> Result<KfragReissue> {
+        let manifest = self
+            .current
+            .as_ref()
+            .ok_or_else(|| anyhow!("nothing exported yet"))?;
+        let signer = self.signer();
+        let mut kfrags = Vec::new();
+        for (group, machine_id) in manifest.memberships() {
+            let receiver = crypto::umbral_pk_from(&self.machines[&machine_id].umbral_pk)?;
+            kfrags.push(KfragEntry {
+                kfrag: crypto::generate_kfrag(&self.group_secret(&group)?, &receiver, &signer),
+                group,
+                machine_id,
+            });
+        }
+        let mut pkg = KfragReissue {
+            manifest_version: manifest.version,
+            manifest_hash: manifest.hash(),
+            kfrags,
+            root_sig: [0; 64],
+        };
+        pkg.sign(&self.root_signing_key());
+        pkg.verify(&self.root_public_key(), manifest)
+            .context("self-check of the kfrag reissue failed")?;
+        Ok(pkg)
     }
 
     /// Builds, signs and records the next manifest, plus kfrags for every new membership.
@@ -623,6 +652,40 @@ mod tests {
             forged
                 .verify(&st.root_public_key(), Some(&p1.manifest))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn reissue_covers_current_members_only() {
+        let mut st = RootState::init();
+        assert!(st.reissue_kfrags().is_err(), "nothing exported yet");
+        enroll(&mut st, "m1");
+        enroll(&mut st, "m2");
+        st.group_create("ops", false).unwrap();
+        st.group_add("ops", &["m1".into(), "m2".into()]).unwrap();
+        st.export().unwrap();
+        st.group_remove("ops", &["m2".into()]).unwrap();
+        st.export().unwrap();
+        let manifest = st.current.clone().unwrap();
+        let r = st.reissue_kfrags().unwrap();
+        let who: Vec<_> = r.kfrags.iter().map(|k| k.machine_id.as_str()).collect();
+        assert_eq!(who, ["m1"]);
+        r.verify(&st.root_public_key(), &manifest).unwrap();
+        assert_eq!(
+            st.version(),
+            manifest.version,
+            "reissue doesn't bump the version"
+        );
+
+        let mut dropped = r.clone();
+        dropped.kfrags.clear();
+        assert!(dropped.verify(&st.root_public_key(), &manifest).is_err());
+        st.group_add("ops", &["m2".into()]).unwrap();
+        st.export().unwrap();
+        assert!(
+            r.verify(&st.root_public_key(), st.current.as_ref().unwrap())
+                .is_err(),
+            "bound to a version"
         );
     }
 

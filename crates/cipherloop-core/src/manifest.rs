@@ -16,6 +16,7 @@ use crate::{
 const D_MANIFEST: &str = "cipherloop/v1/manifest";
 const D_BUNDLE: &str = "cipherloop/v1/kfrag-bundle";
 const D_CERT_BUNDLE: &str = "cipherloop/v1/cert-bundle";
+const D_KFRAG_REISSUE: &str = "cipherloop/v1/kfrag-reissue";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -441,6 +442,85 @@ impl UpdatePackage {
                     c.group, c.machine_id
                 )));
             }
+        }
+        Ok(())
+    }
+}
+
+/// Fresh kfrags for every current membership of one manifest version, signed by the root.
+///
+/// Used when the server's local kfrag database was lost (kfrags are never backed up). It is
+/// bound to an exact manifest version and hash, so it can't be replayed after a membership
+/// change; the server still stores kfrags only for memberships it considers active, so a
+/// member who left (server-side state) does not regain access.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KfragReissue {
+    pub manifest_version: u64,
+    #[serde(with = "b64")]
+    pub manifest_hash: [u8; 32],
+    /// Sorted by `(group, machine_id)`; exactly the memberships of that manifest.
+    pub kfrags: Vec<KfragEntry>,
+    #[serde(with = "b64")]
+    pub root_sig: [u8; 64],
+}
+
+impl KfragReissue {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut e = Enc::new(D_KFRAG_REISSUE);
+        e.u64(self.manifest_version)
+            .bytes(&self.manifest_hash)
+            .bytes(&kfrag_bundle_hash(&self.kfrags));
+        e.finish()
+    }
+
+    pub fn sign(&mut self, root_sk: &crypto::Ed25519SigningKey) {
+        self.root_sig = crypto::ed25519_sign(root_sk, &self.signing_bytes());
+    }
+
+    /// Checks the root signature, the binding to `manifest`, exact coverage of its memberships
+    /// and every kfrag.
+    pub fn verify(&self, root_pk: &[u8; 32], manifest: &Manifest) -> Result<()> {
+        crypto::ed25519_verify(
+            root_pk,
+            &self.signing_bytes(),
+            &self.root_sig,
+            "kfrag reissue",
+        )?;
+        if self.manifest_version != manifest.version || self.manifest_hash != manifest.hash() {
+            return Err(invalid(format!(
+                "kfrag reissue is for manifest v{}, current is v{}",
+                self.manifest_version, manifest.version
+            )));
+        }
+        for w in self.kfrags.windows(2) {
+            if (&w[0].group, &w[0].machine_id) >= (&w[1].group, &w[1].machine_id) {
+                return Err(invalid("reissued kfrags must be sorted and unique"));
+            }
+        }
+        let covered: BTreeSet<_> = self
+            .kfrags
+            .iter()
+            .map(|k| (k.group.clone(), k.machine_id.clone()))
+            .collect();
+        if covered != manifest.memberships() {
+            return Err(invalid(
+                "reissued kfrags must cover exactly the manifest's memberships",
+            ));
+        }
+        let signer_vk = manifest.root_verifying_key()?;
+        for k in &self.kfrags {
+            let g = manifest
+                .group(&k.group)
+                .ok_or_else(|| invalid("kfrag for unknown group"))?;
+            let m = manifest
+                .machine(&k.machine_id)
+                .ok_or_else(|| invalid("kfrag for unknown machine"))?;
+            crypto::verify_kfrag(
+                &k.kfrag,
+                &signer_vk,
+                &crypto::umbral_pk_from(&g.gpk)?,
+                &crypto::umbral_pk_from(&m.umbral_pk)?,
+            )?;
         }
         Ok(())
     }

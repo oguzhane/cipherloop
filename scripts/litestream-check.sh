@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Verifies the cipherloop server under real Litestream replication (file replica):
 #   - writes keep working while Litestream checkpoints (busy_timeout), no 5xx
-#   - only server.db is replicated; no nonces in the replica
-#   - a restored database recovers every blob (root) and serves members correctly:
-#     current members read, removed and left members stay out, newer packages apply
+#   - only server.db is replicated; no kfrags and no nonces reach the replica
+#   - a restored database recovers every blob (root); a server on it has no kfrags until the
+#     root reissues them, after which current members read and removed/left members stay out
 #
 # Usage: scripts/litestream-check.sh            (uses $LITESTREAM or `litestream` on PATH)
 # Skips (exit 0) when Litestream is not installed.
@@ -128,7 +128,7 @@ step "final sync, then stop"
 stop "$LS_PID"; LS_PID=""
 "$LITESTREAM" replicate -once -config litestream.yml >>litestream.log 2>&1
 stop "$SERVER_PID"; SERVER_PID=""
-[ -z "$(find replica -name '*nonce*')" ] || fail "nonce database was replicated"
+[ -z "$(find replica -name '*nonce*' -o -name '*kfrag*')" ] || fail "a local-only database was replicated"
 
 ! grep -q "level=ERROR" litestream.log || fail "litestream logged errors"
 
@@ -138,7 +138,7 @@ INFO="$("$SERVER" info --db restored/server.db)"
 echo "$INFO"
 expect_eq "$(echo "$INFO" | awk '$1=="manifest_version"{print $2}')" "3"
 expect_eq "$(echo "$INFO" | awk '$1=="blobs"{print $2}')" "45"
-TABLES=$(sqlite3 restored/server.db "SELECT name FROM sqlite_master WHERE type='table' AND name='nonces'" 2>/dev/null || true)
+TABLES=$(sqlite3 restored/server.db "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('nonces','kfrags')")
 expect_eq "$TABLES" ""
 
 step "root recovers every blob from the restored database"
@@ -146,8 +146,17 @@ step "root recovers every blob from the restored database"
 expect_eq "$(find recovered -name '*.bin' | wc -l | tr -d ' ')" "45"
 cmp data-m3-7.txt recovered/ops/load/m3/7.bin || fail "recovered content differs"
 
-step "server on the restored database"
+step "server on the restored database: no kfrags until the root reissues them"
 start_server restored/server.db
+expect_eq "$("$SERVER" info --db restored/server.db | awk '$1=="missing_kfrags"{print $2}')" "1"
+expect_fail_with "404" "$AGENT" --home m1 get --group ops load/m3/15
+"${ROOT[@]}" reissue-kfrags --out reissue.clk >/dev/null
+IMPORT=("$SERVER" import-kfrags reissue.clk --db restored/server.db --root-pub root.pub)
+expect_fail_with "stop the server first" "${IMPORT[@]}"
+stop "$SERVER_PID"; SERVER_PID=""
+OUT="$("${IMPORT[@]}")"
+start_server restored/server.db
+case "$OUT" in *"stored 1 kfrag(s), skipped 1"*) ;; *) fail "unexpected reissue result: $OUT" ;; esac
 expect_eq "$("$AGENT" --home m1 get --group ops load/m3/15)" "m3 blob 15"
 expect_fail_with "404" "$AGENT" --home m3 get --group ops load/m1/1
 expect_fail_with "404" "$AGENT" --home m2 get --group ops load/m1/1

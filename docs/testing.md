@@ -28,7 +28,7 @@ One test binary (`tests/e2e/main.rs`), so linking happens once. There's one modu
 | `disclosure.rs` | `/v1/me` shows only the caller's groups; no manifest or leaves endpoint |
 | `auth.rs` | request signatures: skew window, nonce replay, path and body binding, unknown machines |
 | `recovery.rs` | offline recovery from an export or a database copy, tamper reporting, output path safety |
-| `storage.rs` | nonces kept out of `server.db`, replay protection via the nonce database, WAL checkpointing in default versus Litestream mode, `info` |
+| `storage.rs` | kfrags and nonces kept out of `server.db` (no kfrag bytes ever in the backed-up file), replay protection via the nonce database, WAL checkpointing in default versus Litestream mode, kfrag reissue via `import-kfrags` (current members only; older, forged or unsigned reissue refused; refused while the server runs), re-uploading the current package after a failed kfrag step, `info` |
 
 ### The `World` fixture
 
@@ -75,7 +75,7 @@ async fn removed_member_loses_access() {
 
 ### Reliability and speed
 
-- The whole suite (45 tests) runs in about a second on a laptop and is stable across repeated
+- The whole suite (50 tests) runs in about a second on a laptop and is stable across repeated
   runs (`for i in $(seq 10); do cargo e2e -q; done`).
 - The suite was checked against deliberate regressions: keeping removed members' kfrags,
   ignoring the history rule, and skipping sender-certificate checks each made the targeted
@@ -94,7 +94,8 @@ async fn removed_member_loses_access() {
 `scripts/e2e-cli.sh` builds the binaries and drives a full ceremony in a temporary directory:
 root init, server start on a free port, enroll three machines, group setup, put/get, a duplicate
 id (409), an invalid id, leave, server leave export, root apply-leaves, a stale package (409),
-and recovery from an export and from the database. It fails on the first unexpected result and
+the local kfrag database (lost, then reissued by the root), and recovery from an export and from
+the database. It fails on the first unexpected result and
 prints the server log.
 
 `BIN_DIR=target/release scripts/e2e-cli.sh` tests prebuilt release binaries instead.

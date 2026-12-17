@@ -102,6 +102,7 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
 | Revoke a machine everywhere | `cipherloop-root machine revoke m2`, then `export` and upload |
 | Leave a group (by the member) | `cipherloop-agent leave ops` (immediate). Later, on the server host: `cipherloop-server leaves --out leaves.json`, then `cipherloop-root group apply-leaves leaves.json`, then `export` |
 | Change history sharing | `cipherloop-root group set-history ops on\|off`, then `export` and upload |
+| Lost kfrag database (for example after a restore) | `cipherloop-root reissue-kfrags --out reissue.clk`; on the server host, with the server stopped, `cipherloop-server import-kfrags reissue.clk --db … --root-pub root.pub` |
 | Disaster recovery | `cipherloop-server export --out blobs.clx`, then `cipherloop-root recover --in blobs.clx --out recovered/` (or `recover --db <copy of server db>`), which writes `recovered/<group>/<id>.bin` |
 
 ## Operating notes
@@ -110,9 +111,10 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
 - **Root state:** `root.clr` holds every group secret. Keep it air-gapped, with at least two
   encrypted offline backups. Losing it makes recovery impossible.
 - **Machine keys:** set `CIPHERLOOP_AGENT_PASSPHRASE` at `init` to encrypt them at rest.
-- **Server backups:** back up `server.db` with Litestream (run the server with `--litestream`;
-  never back up `server-nonces.db`). Backups contain removed members' kfrags for their
-  retention window, so keep retention short and encrypt and restrict the bucket. See
+- **Server backups:** back up only `server.db` (blobs and non-secret state) with Litestream, and
+  run the server with `--litestream`. Kfrags (`server-kfrags.db`) and nonces
+  (`server-nonces.db`) are local-only and never backed up, so a backup can't decrypt anything.
+  After a restore, the root reissues kfrags (`cipherloop-root reissue-kfrags`). See
   [`docs/backup.md`](docs/backup.md).
 - **Blob ids are metadata:** the server sees them in plaintext, so don't put secrets in ids.
 - **Clocks:** machines must be within ±5 minutes of the server (request signatures).
@@ -127,5 +129,5 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
 | [`docs/core-architecture.md`](docs/core-architecture.md) | core crate design, every cryptographic term, glossary |
 | [`docs/server-architecture.md`](docs/server-architecture.md) | server internals, storage, wire format |
 | [`docs/agent-architecture.md`](docs/agent-architecture.md) | machine agent: keys, verification, operations, CLI |
-| [`docs/backup.md`](docs/backup.md) | Litestream backups: what is replicated, the kfrag risk, settings, restore runbook |
+| [`docs/backup.md`](docs/backup.md) | Litestream backups: the three databases, what is replicated, settings, restore runbook with kfrag reissue |
 | [`docs/testing.md`](docs/testing.md) | test layers, the end-to-end harness, conventions, CLI smoke test |

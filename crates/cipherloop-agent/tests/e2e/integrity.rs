@@ -60,7 +60,8 @@ async fn reader_rejects_a_blob_whose_sender_certificate_was_swapped() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_and_tampered_update_packages_are_refused() {
     let mut w = World::with_groups(&[("ops", false, &["m1"])]).await;
-    let old = w.packages[1].clone();
+    // packages[1] is current (re-uploading it is allowed and idempotent); packages[0] is older.
+    let old = w.packages[0].clone();
     assert_http!(
         upload_update(&w.server.url, &old).await,
         StatusCode::CONFLICT,

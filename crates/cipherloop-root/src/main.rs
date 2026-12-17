@@ -58,6 +58,11 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Fresh kfrags for all current members (after the server lost its local kfrag database).
+    ReissueKfrags {
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Disaster recovery: decrypt blobs from a server export or a copy of the server database.
     Recover {
         #[arg(long = "in", conflicts_with = "db", required_unless_present = "db")]
@@ -214,6 +219,17 @@ fn main() -> Result<()> {
                 "manifest v{} with {} new kfrag(s) written to {}",
                 pkg.manifest.version,
                 pkg.kfrags.len(),
+                out.display()
+            );
+        }
+        Cmd::ReissueKfrags { out } => {
+            dirty = false;
+            let pkg = st.reissue_kfrags()?;
+            write_private(out, &serde_json::to_vec_pretty(&pkg)?)?;
+            println!(
+                "{} kfrag(s) for manifest v{} written to {}",
+                pkg.kfrags.len(),
+                pkg.manifest_version,
                 out.display()
             );
         }

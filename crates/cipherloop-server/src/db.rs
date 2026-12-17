@@ -1,7 +1,21 @@
 //! SQLite storage. The server stores only public material: manifests, kfrags and ciphertexts.
+//!
+//! Three files:
+//! - the main database (`server.db`): blobs and all non-secret state; safe to back up;
+//! - the kfrag database (`<stem>-kfrags.db`): re-encryption keys; local only, never backed up;
+//! - the nonce database (`<stem>-nonces.db`): replay protection; local only, never backed up.
+//!
+//! SQLite cannot commit atomically across WAL databases, so kfrag writes are ordered to fail
+//! safe: on removal or leave the kfrag is deleted before the membership changes; on a new
+//! membership the membership is committed before the kfrag is stored. A crash in between can
+//! only leave an active member without a kfrag (no access), never a removed member with one.
+//!
+//! A serving instance holds an exclusive lock on `<stem>.lock`, so offline writers such as
+//! `import-kfrags` can't interleave with membership changes.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -11,7 +25,7 @@ use cipherloop_core::{
     blob::{Blob, BlobMeta},
     cert::MyGroup,
     leave::LeaveRequest,
-    manifest::{MachineEntry, MachineStatus, Manifest, UpdatePackage},
+    manifest::{KfragEntry, MachineEntry, MachineStatus, Manifest, UpdatePackage},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -39,12 +53,6 @@ CREATE TABLE IF NOT EXISTS memberships (
     machine         TEXT NOT NULL,
     state           TEXT NOT NULL,
     access_from_seq INTEGER NOT NULL,
-    PRIMARY KEY (grp, machine)
-);
-CREATE TABLE IF NOT EXISTS kfrags (
-    grp     TEXT NOT NULL,
-    machine TEXT NOT NULL,
-    kfrag   BLOB NOT NULL,
     PRIMARY KEY (grp, machine)
 );
 CREATE TABLE IF NOT EXISTS blobs (
@@ -84,6 +92,17 @@ CREATE TABLE IF NOT EXISTS leaves (
 );
 ";
 
+/// Re-encryption keys live in their own, local-only database so that backups of the main
+/// database never contain them (a removed member's kfrag in a backup would decrypt the group).
+const KFRAG_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS kfrags (
+    grp     TEXT NOT NULL,
+    machine TEXT NOT NULL,
+    kfrag   BLOB NOT NULL,
+    PRIMARY KEY (grp, machine)
+);
+";
+
 /// Replay-protection state lives in its own, local-only database: it is ephemeral, written on
 /// every request, and must not be part of backups (see docs/backup.md).
 const NONCE_SCHEMA: &str = "
@@ -103,17 +122,56 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct DbOptions {
     /// Path of the local nonce database. Defaults to [`default_nonce_path`].
     pub nonce_db: Option<PathBuf>,
+    /// Path of the local kfrag database. Defaults to [`default_kfrag_path`].
+    pub kfrag_db: Option<PathBuf>,
     /// Litestream owns WAL checkpointing of the main database: the server never checkpoints it.
     pub litestream: bool,
 }
 
-/// `<dir>/<stem>-nonces.db` next to the main database.
-pub fn default_nonce_path(db: &Path) -> PathBuf {
+fn sibling(db: &Path, suffix: &str) -> PathBuf {
     let stem = db
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("cipherloop");
-    db.with_file_name(format!("{stem}-nonces.db"))
+    db.with_file_name(format!("{stem}-{suffix}.db"))
+}
+
+/// `<dir>/<stem>-nonces.db` next to the main database.
+pub fn default_nonce_path(db: &Path) -> PathBuf {
+    sibling(db, "nonces")
+}
+
+/// `<dir>/<stem>-kfrags.db` next to the main database.
+pub fn default_kfrag_path(db: &Path) -> PathBuf {
+    sibling(db, "kfrags")
+}
+
+/// `<dir>/<stem>.lock` next to the main database: held exclusively while serving or importing.
+pub fn lock_path(db: &Path) -> PathBuf {
+    db.with_extension("lock")
+}
+
+/// Takes the exclusive lock for writers of the kfrag database (released when dropped).
+fn acquire_lock(db: &Path) -> Result<File> {
+    let path = lock_path(db);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => bail!(
+            "{} is in use by another cipherloop-server process (lock {} is held); stop the \
+             server first",
+            db.display(),
+            path.display()
+        ),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", path.display()))
+        }
+    }
 }
 
 /// Summary used by operators, for example to find which update packages to re-upload after a
@@ -124,6 +182,10 @@ pub struct DbInfo {
     pub groups: u64,
     pub active_memberships: u64,
     pub blobs: u64,
+    /// Stored kfrags, when the kfrag database was opened.
+    pub kfrags: Option<u64>,
+    /// Active memberships without a kfrag (those members can't read until a reissue).
+    pub missing_kfrags: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,9 +232,13 @@ pub struct StoredBlob {
 
 pub struct Db {
     conn: Connection,
+    /// Local kfrag database; serving instances (and `info`, read-only) open it.
+    kfrags: Option<Connection>,
     /// Local nonce database; only serving instances open it.
     nonces: Option<Connection>,
     litestream: bool,
+    /// Exclusive lock while serving or importing kfrags.
+    _lock: Option<File>,
 }
 
 fn open_conn(path: &Path) -> Result<Connection> {
@@ -194,29 +260,201 @@ impl Db {
         conn.execute_batch(SCHEMA)?;
         Ok(Db {
             conn,
+            kfrags: None,
             nonces: None,
             litestream: false,
+            _lock: None,
         })
     }
 
-    /// Opens the main database and the local nonce database for a serving instance.
-    pub fn open_for_serving(path: &Path, opts: &DbOptions) -> Result<Self> {
+    /// Opens the main database and, if it exists, the kfrag database (for `info`).
+    pub fn open_with_kfrags(path: &Path, kfrag_db: &Path) -> Result<Self> {
         let mut db = Self::open(path)?;
+        if kfrag_db.exists() {
+            let k = open_conn(kfrag_db)?;
+            k.execute_batch(KFRAG_SCHEMA)?;
+            db.kfrags = Some(k);
+        }
+        Ok(db)
+    }
+
+    /// Opens all three databases for a serving instance. Fails if another process serves or
+    /// imports on the same database.
+    pub fn open_for_serving(path: &Path, opts: &DbOptions) -> Result<Self> {
+        let lock = acquire_lock(path)?;
+        let mut db = Self::open(path)?;
+        db._lock = Some(lock);
         let nonce_path = opts
             .nonce_db
             .clone()
             .unwrap_or_else(|| default_nonce_path(path));
-        if nonce_path == path {
-            bail!(
-                "the nonce database must be a separate file from {}",
-                path.display()
-            );
+        let kfrag_path = opts
+            .kfrag_db
+            .clone()
+            .unwrap_or_else(|| default_kfrag_path(path));
+        if nonce_path == path || kfrag_path == path || nonce_path == kfrag_path {
+            bail!("the main, kfrag and nonce databases must be three separate files");
         }
         let nonces = open_conn(&nonce_path)?;
         nonces.execute_batch(NONCE_SCHEMA)?;
+        let kfrags = open_conn(&kfrag_path)?;
+        kfrags.execute_batch(KFRAG_SCHEMA)?;
         db.nonces = Some(nonces);
+        db.kfrags = Some(kfrags);
         db.litestream = opts.litestream;
+        db.migrate_legacy_kfrags()?;
+        db.reconcile_kfrags()?;
         Ok(db)
+    }
+
+    /// Opens the main and kfrag databases to import root-reissued kfrags. Takes the serving
+    /// lock, so it fails while the server is running. Never checkpoints the main database
+    /// (Litestream may be replicating it).
+    pub fn open_for_import(path: &Path, kfrag_db: &Path) -> Result<Self> {
+        if kfrag_db == path {
+            bail!("the main and kfrag databases must be separate files");
+        }
+        let lock = acquire_lock(path)?;
+        let mut db = Self::open(path)?;
+        db._lock = Some(lock);
+        let kfrags = open_conn(kfrag_db)?;
+        kfrags.execute_batch(KFRAG_SCHEMA)?;
+        db.kfrags = Some(kfrags);
+        db.litestream = true;
+        db.migrate_legacy_kfrags()?;
+        db.reconcile_kfrags()?;
+        Ok(db)
+    }
+
+    fn kfrag_conn(&self) -> Result<&Connection> {
+        self.kfrags
+            .as_ref()
+            .ok_or_else(|| anyhow!("kfrag database not open (use Db::open_for_serving)"))
+    }
+
+    /// Earlier versions kept kfrags in the main database: move them out and erase them there.
+    fn migrate_legacy_kfrags(&mut self) -> Result<()> {
+        let legacy: i64 = self.conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'kfrags'",
+            [],
+            |r| r.get(0),
+        )?;
+        if legacy == 0 {
+            return Ok(());
+        }
+        let rows: Vec<(String, String, Vec<u8>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT grp, machine, kfrag FROM kfrags")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let k = self.kfrags.as_mut().expect("opened");
+        let tx = k.transaction()?;
+        for (g, m, kf) in &rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO kfrags (grp, machine, kfrag) VALUES (?1, ?2, ?3)",
+                params![g, m, kf],
+            )?;
+        }
+        tx.commit()?;
+        self.checkpoint_kfrags()?;
+        // secure_delete zeroes the freed pages locally. Backups taken before this migration
+        // still contain them and should be expired.
+        self.conn
+            .execute_batch("DELETE FROM kfrags; DROP TABLE kfrags;")?;
+        self.checkpoint()?;
+        tracing::warn!(moved = rows.len(), "moved kfrags out of the main database");
+        Ok(())
+    }
+
+    /// Deletes kfrags whose membership isn't active (for example after a crash between the
+    /// two databases, or after restoring an older main database).
+    fn reconcile_kfrags(&mut self) -> Result<()> {
+        let active = self.active_memberships()?;
+        let stored = self.kfrag_keys()?;
+        let stale: Vec<_> = stored.difference(&active).collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let k = self.kfrags.as_mut().expect("opened");
+        let tx = k.transaction()?;
+        for (g, m) in &stale {
+            tx.execute(
+                "DELETE FROM kfrags WHERE grp = ?1 AND machine = ?2",
+                params![g, m],
+            )?;
+        }
+        tx.commit()?;
+        self.checkpoint_kfrags()?;
+        tracing::warn!(
+            deleted = stale.len(),
+            "deleted kfrags without an active membership"
+        );
+        Ok(())
+    }
+
+    fn active_memberships(&self) -> Result<BTreeSet<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT grp, machine FROM memberships WHERE state = 'active'")?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    fn kfrag_keys(&self) -> Result<BTreeSet<(String, String)>> {
+        let mut stmt = self
+            .kfrag_conn()?
+            .prepare("SELECT grp, machine FROM kfrags")?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// The kfrag database is never replicated, so it is always checkpointed: deleted kfrags
+    /// leave the local disk immediately (with secure_delete).
+    fn checkpoint_kfrags(&self) -> Result<()> {
+        self.kfrag_conn()?
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    fn delete_kfrags(&mut self, keys: &[(String, String)]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.kfrag_conn()?;
+        let tx = self.kfrags.as_mut().expect("checked").transaction()?;
+        for (g, m) in keys {
+            tx.execute(
+                "DELETE FROM kfrags WHERE grp = ?1 AND machine = ?2",
+                params![g, m],
+            )?;
+        }
+        tx.commit()?;
+        self.checkpoint_kfrags()
+    }
+
+    /// Stores kfrags, but only for memberships that are active right now. Returns how many were
+    /// stored. Used after an update, for a same-version re-upload, and for a root reissue.
+    pub fn store_kfrags(&mut self, entries: &[KfragEntry]) -> Result<usize> {
+        let active = self.active_memberships()?;
+        self.kfrag_conn()?;
+        let tx = self.kfrags.as_mut().expect("checked").transaction()?;
+        let mut stored = 0;
+        for k in entries {
+            if active.contains(&(k.group.clone(), k.machine_id.clone())) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO kfrags (grp, machine, kfrag) VALUES (?1, ?2, ?3)",
+                    params![k.group, k.machine_id, k.kfrag],
+                )?;
+                stored += 1;
+            }
+        }
+        tx.commit()?;
+        self.checkpoint_kfrags()?;
+        Ok(stored)
     }
 
     /// Flushes the WAL into the main file and truncates it, so deleted key material does not
@@ -233,7 +471,17 @@ impl Db {
 
     pub fn info(&self) -> Result<DbInfo> {
         let count = |sql: &str| -> Result<u64> { Ok(self.conn.query_row(sql, [], |r| r.get(0))?) };
+        let (kfrags, missing_kfrags) = match &self.kfrags {
+            Some(_) => {
+                let stored = self.kfrag_keys()?;
+                let missing = self.active_memberships()?.difference(&stored).count() as u64;
+                (Some(stored.len() as u64), Some(missing))
+            }
+            None => (None, None),
+        };
         Ok(DbInfo {
+            kfrags,
+            missing_kfrags,
             manifest_version: self.conn.query_row(
                 "SELECT max(version) FROM manifests",
                 [],
@@ -273,13 +521,49 @@ impl Db {
             .transpose()
     }
 
-    /// Applies an already verified update package atomically.
+    /// Applies an already verified update package.
     ///
     /// New memberships get their kfrag and become active. Memberships missing from the
-    /// manifest lose their kfrag in the same transaction. A membership the member left stays
-    /// `left` until a later manifest re-adds it with a fresh kfrag.
+    /// manifest are removed and lose their kfrag. A membership the member left stays `left`
+    /// until a later manifest re-adds it with a fresh kfrag. Order (fail safe across files):
+    /// 1. delete kfrags of memberships being removed (kfrag database);
+    /// 2. commit the manifest and membership state (main database);
+    /// 3. store kfrags of new memberships (kfrag database).
     pub fn apply_update(&mut self, pkg: &UpdatePackage, now: u64) -> Result<()> {
         let m = &pkg.manifest;
+        let wanted = m.memberships();
+        let bundle: BTreeMap<_, _> = pkg
+            .kfrags
+            .iter()
+            .map(|k| ((k.group.clone(), k.machine_id.clone()), &k.kfrag))
+            .collect();
+        let mut removed = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT grp, machine, state FROM memberships WHERE state != 'removed'")?;
+            let rows: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?;
+            for (g, mach, _) in rows {
+                if !wanted.contains(&(g.clone(), mach.clone())) {
+                    removed.push((g, mach));
+                }
+            }
+        }
+        for key @ (grp, machine) in &wanted {
+            if !bundle.contains_key(key) {
+                match membership_q(&self.conn, grp, machine)?.map(|e| e.state) {
+                    Some(MembershipState::Active) | Some(MembershipState::Left) => {}
+                    _ => bail!("no kfrag for new membership {grp}/{machine}"),
+                }
+            }
+        }
+
+        // 1. Revoke first.
+        self.delete_kfrags(&removed)?;
+
+        // 2. Membership state.
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO manifests (version, hash, body, applied_at) VALUES (?1, ?2, ?3, ?4)",
@@ -319,51 +603,27 @@ impl Db {
         }
 
         let next_seq = next_blob_seq(&tx)?;
-        let bundle: BTreeMap<_, _> = pkg
-            .kfrags
-            .iter()
-            .map(|k| ((k.group.clone(), k.machine_id.clone()), &k.kfrag))
-            .collect();
-        let wanted = m.memberships();
         for key @ (grp, machine) in &wanted {
-            let existing = membership_q(&tx, grp, machine)?;
-            if let Some(kfrag) = bundle.get(key) {
-                tx.execute(
-                    "INSERT OR REPLACE INTO kfrags (grp, machine, kfrag) VALUES (?1, ?2, ?3)",
-                    params![grp, machine, kfrag],
-                )?;
-                let access_from = match &existing {
+            if bundle.contains_key(key) {
+                let access_from = match membership_q(&tx, grp, machine)? {
                     Some(e) if e.state == MembershipState::Active => e.access_from_seq,
                     _ => next_seq,
                 };
                 upsert_membership(&tx, grp, machine, MembershipState::Active, access_from)?;
-            } else {
-                match existing.map(|e| e.state) {
-                    Some(MembershipState::Active) | Some(MembershipState::Left) => {}
-                    _ => bail!("no kfrag for new membership {grp}/{machine}"),
-                }
             }
         }
-        let current: Vec<(String, String)> = {
-            let mut stmt =
-                tx.prepare("SELECT grp, machine FROM memberships WHERE state != 'removed'")?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?
-        };
-        for (grp, machine) in current {
-            if !wanted.contains(&(grp.clone(), machine.clone())) {
-                tx.execute(
-                    "DELETE FROM kfrags WHERE grp = ?1 AND machine = ?2",
-                    params![grp, machine],
-                )?;
-                tx.execute(
-                    "UPDATE memberships SET state = 'removed' WHERE grp = ?1 AND machine = ?2",
-                    params![grp, machine],
-                )?;
-            }
+        for (grp, machine) in &removed {
+            tx.execute(
+                "UPDATE memberships SET state = 'removed' WHERE grp = ?1 AND machine = ?2",
+                params![grp, machine],
+            )?;
         }
         tx.commit()?;
-        self.checkpoint()
+        self.checkpoint()?;
+
+        // 3. Grant last.
+        self.store_kfrags(&pkg.kfrags)?;
+        Ok(())
     }
 
     // ---------- lookups ----------
@@ -420,7 +680,7 @@ impl Db {
 
     pub fn kfrag(&self, grp: &str, machine: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
-            .conn
+            .kfrag_conn()?
             .query_row(
                 "SELECT kfrag FROM kfrags WHERE grp = ?1 AND machine = ?2",
                 [grp, machine],
@@ -541,13 +801,10 @@ impl Db {
 
     // ---------- leave ----------
 
-    /// Immediately deletes the member's kfrag and marks the membership `left`.
+    /// Immediately deletes the member's kfrag, then marks the membership `left`.
     pub fn leave(&mut self, req: &LeaveRequest, now: u64) -> Result<()> {
+        self.delete_kfrags(&[(req.group.clone(), req.machine_id.clone())])?;
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM kfrags WHERE grp = ?1 AND machine = ?2",
-            params![req.group, req.machine_id],
-        )?;
         tx.execute(
             "UPDATE memberships SET state = 'left' WHERE grp = ?1 AND machine = ?2",
             params![req.group, req.machine_id],
@@ -726,6 +983,7 @@ mod tests {
         let ms = BUSY_TIMEOUT.as_millis() as i64;
         assert_eq!(busy_timeout(&db.conn), ms);
         assert_eq!(busy_timeout(db.nonces.as_ref().unwrap()), ms);
+        assert_eq!(busy_timeout(db.kfrags.as_ref().unwrap()), ms);
     }
 
     #[test]
@@ -741,9 +999,117 @@ mod tests {
                 manifest_version: None,
                 groups: 0,
                 active_memberships: 0,
-                blobs: 0
+                blobs: 0,
+                kfrags: None,
+                missing_kfrags: None
             }
         );
+    }
+
+    #[test]
+    fn kfrags_live_only_in_the_local_kfrag_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            Db::open_for_serving(&dir.path().join("server.db"), &DbOptions::default()).unwrap();
+        assert!(
+            !has_table(&db.conn, "kfrags"),
+            "the replicated database holds no kfrags"
+        );
+        assert!(has_table(db.kfrags.as_ref().unwrap(), "kfrags"));
+        assert!(dir.path().join("server-kfrags.db").exists());
+        assert_eq!(
+            default_kfrag_path(Path::new("/x/server.db")),
+            Path::new("/x/server-kfrags.db")
+        );
+    }
+
+    fn insert_membership(db: &Db, grp: &str, machine: &str, state: &str) {
+        db.conn
+            .execute(
+                "INSERT OR REPLACE INTO memberships (grp, machine, state, access_from_seq) VALUES (?1, ?2, ?3, 1)",
+                params![grp, machine, state],
+            )
+            .unwrap();
+    }
+
+    fn entry(grp: &str, machine: &str) -> KfragEntry {
+        KfragEntry {
+            group: grp.into(),
+            machine_id: machine.into(),
+            kfrag: vec![7; 8],
+        }
+    }
+
+    #[test]
+    fn kfrags_are_stored_only_for_active_memberships() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open_for_serving(&dir.path().join("s.db"), &DbOptions::default()).unwrap();
+        insert_membership(&db, "ops", "m1", "active");
+        insert_membership(&db, "ops", "m2", "left");
+        let stored = db
+            .store_kfrags(&[entry("ops", "m1"), entry("ops", "m2"), entry("ops", "m9")])
+            .unwrap();
+        assert_eq!(stored, 1);
+        assert!(db.kfrag("ops", "m1").unwrap().is_some());
+        assert!(
+            db.kfrag("ops", "m2").unwrap().is_none(),
+            "a member who left gets none"
+        );
+        let info = db.info().unwrap();
+        assert_eq!((info.kfrags, info.missing_kfrags), (Some(1), Some(0)));
+    }
+
+    #[test]
+    fn startup_deletes_kfrags_without_an_active_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let mut db = Db::open_for_serving(&path, &DbOptions::default()).unwrap();
+            insert_membership(&db, "ops", "m1", "active");
+            insert_membership(&db, "ops", "m2", "active");
+            db.store_kfrags(&[entry("ops", "m1"), entry("ops", "m2")])
+                .unwrap();
+            // A crash after the membership change but before the kfrag delete would leave this.
+            insert_membership(&db, "ops", "m2", "removed");
+        }
+        let db = Db::open_for_serving(&path, &DbOptions::default()).unwrap();
+        assert!(db.kfrag("ops", "m1").unwrap().is_some());
+        assert!(db.kfrag("ops", "m2").unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_kfrags_are_moved_out_of_the_main_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let db = Db::open(&path).unwrap();
+            insert_membership(&db, "ops", "m1", "active");
+            db.conn
+                .execute_batch(
+                    "CREATE TABLE kfrags (grp TEXT, machine TEXT, kfrag BLOB, PRIMARY KEY (grp, machine));
+                     INSERT INTO kfrags VALUES ('ops', 'm1', x'0102');",
+                )
+                .unwrap();
+        }
+        let db = Db::open_for_serving(&path, &DbOptions::default()).unwrap();
+        assert!(!has_table(&db.conn, "kfrags"));
+        assert_eq!(db.kfrag("ops", "m1").unwrap(), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn serving_and_importing_exclude_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let kfrags = default_kfrag_path(&path);
+        let serving = Db::open_for_serving(&path, &DbOptions::default()).unwrap();
+        let e = Db::open_for_import(&path, &kfrags).err().expect("locked");
+        assert!(e.to_string().contains("stop the server first"), "{e}");
+        assert!(Db::open_for_serving(&path, &DbOptions::default()).is_err());
+        drop(serving);
+        let importing = Db::open_for_import(&path, &kfrags).unwrap();
+        assert!(Db::open_for_serving(&path, &DbOptions::default()).is_err());
+        drop(importing);
+        Db::open_for_serving(&path, &DbOptions::default()).unwrap();
     }
 
     #[test]
@@ -752,7 +1118,7 @@ mod tests {
         let path = dir.path().join("server.db");
         let opts = DbOptions {
             nonce_db: Some(path.clone()),
-            litestream: false,
+            ..Default::default()
         };
         assert!(Db::open_for_serving(&path, &opts).is_err());
     }

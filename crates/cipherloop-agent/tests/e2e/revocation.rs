@@ -47,12 +47,16 @@ async fn removed_members_kfrag_is_erased_from_disk() {
         .kfrag
         .clone();
     assert!(
-        contains(&w.db_bytes(), &kfrag),
-        "control: present before removal"
+        contains(&w.kfrag_db_bytes(), &kfrag),
+        "control: present in the kfrag database before removal"
+    );
+    assert!(
+        !contains(&w.db_bytes(), &kfrag),
+        "never in the backed-up database"
     );
     w.remove("ops", &["m3"]).await;
     assert!(
-        !contains(&w.db_bytes(), &kfrag),
+        !contains(&w.kfrag_db_bytes(), &kfrag),
         "secure_delete + WAL checkpoint erase it"
     );
 }
@@ -67,12 +71,20 @@ async fn stolen_database_plus_removed_members_key_decrypts_nothing() {
     ];
     w.remove("ops", &["m3"]).await;
 
+    // The attacker steals the whole server: the main database and the local kfrag database.
     let dir = tempfile::tempdir().unwrap();
-    let stolen = dir.path().join("stolen.db");
-    w.snapshot_db(&stolen);
-    assert_eq!(decrypt_with_stolen_db(&w, &stolen, "m3", &ids), 0);
+    let (blobs, kfrags) = (
+        dir.path().join("stolen.db"),
+        dir.path().join("stolen-kfrags.db"),
+    );
+    w.snapshot_db(&blobs);
+    w.snapshot_kfrag_db(&kfrags);
+    assert_eq!(decrypt_with_stolen_db(&w, &blobs, &kfrags, "m3", &ids), 0);
     // Control: the same attack with a current member's key works, so the check is meaningful.
-    assert_eq!(decrypt_with_stolen_db(&w, &stolen, "m2", &ids), ids.len());
+    assert_eq!(
+        decrypt_with_stolen_db(&w, &blobs, &kfrags, "m2", &ids),
+        ids.len()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -144,9 +156,15 @@ async fn readded_member_gets_a_fresh_kfrag_and_a_new_history_boundary() {
 
 /// Tries every kfrag in a stolen database against the blobs with `who`'s secret key, skipping
 /// all of the library's verification checks. Returns how many blobs were decrypted.
-fn decrypt_with_stolen_db(w: &World, db: &std::path::Path, who: &str, ids: &[String]) -> usize {
+fn decrypt_with_stolen_db(
+    w: &World,
+    db: &std::path::Path,
+    kfrag_db: &std::path::Path,
+    who: &str,
+    ids: &[String],
+) -> usize {
     let my_sk = w.ids[who].umbral_sk();
-    let conn = rusqlite::Connection::open(db).unwrap();
+    let conn = rusqlite::Connection::open(kfrag_db).unwrap();
     let kfrags: Vec<Vec<u8>> = conn
         .prepare("SELECT kfrag FROM kfrags")
         .unwrap()

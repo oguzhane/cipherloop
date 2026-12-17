@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 
 use cipherloop_agent::{Agent, Identity, LocalState, http_status, upload_update, write_private};
@@ -15,12 +16,13 @@ use cipherloop_core::{
     blob::Blob,
     cert::MembershipCert,
     crypto::{self, UmbralPublicKey},
-    manifest::UpdatePackage,
+    manifest::{KfragReissue, UpdatePackage},
     now_unix, request,
 };
 use cipherloop_root::RootState;
-use cipherloop_server::{AppState, Config, Db, DbOptions, router};
+use cipherloop_server::{AppState, Config, Db, DbOptions, ImportResult, router};
 use reqwest::{Method, StatusCode};
+use tokio::{sync::oneshot, task::JoinHandle};
 
 pub const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
 
@@ -55,9 +57,20 @@ pub fn client_rejected<T>(r: anyhow::Result<T>) -> String {
     }
 }
 
+struct Running {
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+    state: Weak<AppState>,
+}
+
 pub struct Server {
     pub url: String,
     pub db_path: PathBuf,
+    /// Kept open across restarts so no other test can take the port meanwhile.
+    socket: std::net::TcpListener,
+    cfg: Config,
+    opts: DbOptions,
+    running: Option<Running>,
     _dir: tempfile::TempDir,
 }
 
@@ -68,23 +81,71 @@ impl Server {
 
     pub async fn start_with(root_pk: [u8; 32], max_payload: usize, opts: DbOptions) -> Server {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("server.db");
-        let db = Db::open_for_serving(&db_path, &opts).unwrap();
-        let state = AppState::new(
-            db,
-            Config {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut server = Server {
+            url: format!("http://{addr}"),
+            db_path: dir.path().join("server.db"),
+            socket,
+            cfg: Config {
                 root_pk,
                 max_payload,
             },
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
-        Server {
-            url,
-            db_path,
+            opts,
+            running: None,
             _dir: dir,
+        };
+        server.serve();
+        server
+    }
+
+    fn serve(&mut self) {
+        let listener = tokio::net::TcpListener::from_std(self.socket.try_clone().unwrap()).unwrap();
+        let db = Db::open_for_serving(&self.db_path, &self.opts).unwrap();
+        let state = AppState::new(db, self.cfg.clone());
+        let weak = Arc::downgrade(&state);
+        let app = router(state);
+        let (tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap()
+        });
+        self.running = Some(Running {
+            shutdown: tx,
+            task,
+            state: weak,
+        });
+    }
+
+    /// Stops serving and releases the databases (and the serving lock).
+    pub async fn stop(&mut self) {
+        if let Some(r) = self.running.take() {
+            let _ = r.shutdown.send(());
+            r.task.await.unwrap();
+            // Connection tasks may still hold the state briefly, and the database is closed
+            // (releasing the serving lock last) after the final reference is dropped.
+            let lock = cipherloop_server::lock_path(&self.db_path);
+            for _ in 0..500 {
+                let free = r.state.strong_count() == 0
+                    && std::fs::File::open(&lock).is_ok_and(|f| f.try_lock().is_ok());
+                if free {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("server still holds its lock 5s after shutdown");
         }
+    }
+
+    /// Serves the same database files again, on the same address (agents keep their URL).
+    pub async fn restart(&mut self) {
+        self.stop().await;
+        self.serve();
     }
 }
 
@@ -112,8 +173,8 @@ impl World {
     /// Server in Litestream mode (no application WAL checkpoints on the main database).
     pub async fn litestream() -> Self {
         let opts = DbOptions {
-            nonce_db: None,
             litestream: true,
+            ..Default::default()
         };
         Self::with_options(DEFAULT_MAX_PAYLOAD, opts).await
     }
@@ -264,18 +325,56 @@ impl World {
         cipherloop_server::default_nonce_path(&self.server.db_path)
     }
 
-    /// Raw bytes of the database file and its write-ahead log.
-    pub fn db_bytes(&self) -> Vec<u8> {
-        let mut raw = std::fs::read(&self.server.db_path).unwrap();
-        raw.extend(std::fs::read(self.server.db_path.with_extension("db-wal")).unwrap_or_default());
-        raw
+    pub fn kfrag_db_path(&self) -> PathBuf {
+        cipherloop_server::default_kfrag_path(&self.server.db_path)
     }
 
-    /// Consistent copy of the server database, as an attacker or a backup would take it.
+    /// Second connection to the live kfrag database.
+    pub fn kfrag_db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.kfrag_db_path()).unwrap()
+    }
+
+    /// Raw bytes of the main (backed-up) database file and its write-ahead log.
+    pub fn db_bytes(&self) -> Vec<u8> {
+        file_and_wal(&self.server.db_path)
+    }
+
+    /// Raw bytes of the local kfrag database file and its write-ahead log.
+    pub fn kfrag_db_bytes(&self) -> Vec<u8> {
+        file_and_wal(&self.kfrag_db_path())
+    }
+
+    /// Consistent copy of the main database, as a backup (or a thief of one) would take it.
     pub fn snapshot_db(&self, dst: &Path) {
-        self.db()
-            .execute("VACUUM INTO ?1", [dst.to_str().unwrap()])
-            .unwrap();
+        snapshot(&self.db(), dst);
+    }
+
+    /// Consistent copy of the local kfrag database (only a thief of the server itself has it).
+    pub fn snapshot_kfrag_db(&self, dst: &Path) {
+        snapshot(&self.kfrag_db(), dst);
+    }
+
+    /// The server's kfrag database is lost (for example a new host after a restore).
+    pub fn lose_kfrags(&self) {
+        self.kfrag_db().execute("DELETE FROM kfrags", []).unwrap();
+    }
+
+    /// The operator's restore step: stop the server, run `import-kfrags`, start it again.
+    pub async fn import_kfrags(&mut self, reissue: &KfragReissue) -> anyhow::Result<ImportResult> {
+        self.server.stop().await;
+        let r = self.import_kfrags_offline(reissue);
+        self.server.restart().await;
+        r
+    }
+
+    /// `import-kfrags` against the current server state, without stopping it first.
+    pub fn import_kfrags_offline(&self, reissue: &KfragReissue) -> anyhow::Result<ImportResult> {
+        cipherloop_server::import_kfrags(
+            &self.server.db_path,
+            &self.kfrag_db_path(),
+            &self.root_pk(),
+            reissue,
+        )
     }
 
     /// Sends a request signed as `id`, bypassing the agent. Returns status and body text.
@@ -321,6 +420,17 @@ impl World {
         .await
         .0
     }
+}
+
+fn file_and_wal(path: &Path) -> Vec<u8> {
+    let mut raw = std::fs::read(path).unwrap();
+    raw.extend(std::fs::read(path.with_extension("db-wal")).unwrap_or_default());
+    raw
+}
+
+fn snapshot(conn: &rusqlite::Connection, dst: &Path) {
+    conn.execute("VACUUM INTO ?1", [dst.to_str().unwrap()])
+        .unwrap();
 }
 
 pub fn owned(v: &[&str]) -> Vec<String> {

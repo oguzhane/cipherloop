@@ -48,16 +48,24 @@ expect_out() {
   case "$out" in *"$pattern"*) echo "$out" ;; *) fail "expected '$pattern' from: $* (got: $out)" ;; esac
 }
 expect_eq() { [ "$1" = "$2" ] || fail "expected '$2', got '$1'"; }
+start_server() {
+  "$SERVER" serve --bind "127.0.0.1:$PORT" --db server.db --root-pub root.pub >>server.log 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 1 50); do curl -fs "$URL/v1/health" >/dev/null 2>&1 && return; sleep 0.1; done
+  fail "server did not start"
+}
+stop_server() {
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=""
+}
 
 step "root: init and genesis"
 "${ROOT[@]}" init >/dev/null
 "${ROOT[@]}" export --out v1.clu
 
 step "server: start on $URL"
-"$SERVER" serve --bind "127.0.0.1:$PORT" --db server.db --root-pub root.pub >server.log 2>&1 &
-SERVER_PID=$!
-for _ in $(seq 1 50); do curl -fs "$URL/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
-curl -fs "$URL/v1/health" >/dev/null || fail "server did not start"
+start_server
 "$AGENT" upload v1.clu --server "$URL"
 
 step "machines: init and enroll"
@@ -90,6 +98,19 @@ expect_out "ops m2 removed" "${ROOT[@]}" group apply-leaves leaves.json
 "${ROOT[@]}" export --out v3.clu
 "$AGENT" upload v3.clu --server "$URL"
 expect_fail_with "409" "$AGENT" upload v2.clu --server "$URL"
+
+step "local key database and kfrag reissue"
+expect_eq "$(sqlite3 server.db "SELECT count(*) FROM sqlite_master WHERE name IN ('kfrags','nonces')")" "0"
+expect_eq "$("$SERVER" info --db server.db | awk '$1=="kfrags"{print $2}')" "1"
+sqlite3 server-kfrags.db "DELETE FROM kfrags"
+expect_fail_with "404" "$AGENT" --home m1 get --group ops reports/q4.txt
+"${ROOT[@]}" reissue-kfrags --out reissue.clk >/dev/null
+expect_fail_with "stop the server first" "$SERVER" import-kfrags reissue.clk --db server.db --root-pub root.pub
+stop_server
+expect_out "stored 1 kfrag(s)" "$SERVER" import-kfrags reissue.clk --db server.db --root-pub root.pub
+start_server
+"$AGENT" --home m1 get --group ops reports/q4.txt -o got2.txt
+cmp q4.txt got2.txt || fail "content differs after reissue"
 
 step "disaster recovery"
 "$SERVER" export --db server.db --out blobs.clx

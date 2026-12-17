@@ -24,14 +24,14 @@ use cipherloop_core::{
     cert::MeResponse,
     crypto,
     leave::LeaveRequest,
-    manifest::{MachineEntry, MachineStatus, UpdatePackage},
+    manifest::{KfragReissue, MachineEntry, MachineStatus, UpdatePackage},
     now_unix,
     request::{self, MAX_SKEW_SECS, NONCE_TTL_SECS, RequestAuth},
 };
 use serde::{Deserialize, Serialize};
 
 use db::MembershipState;
-pub use db::{Db, DbInfo, DbOptions, default_nonce_path};
+pub use db::{Db, DbInfo, DbOptions, default_kfrag_path, default_nonce_path, lock_path};
 
 /// Server configuration.
 #[derive(Clone, Debug)]
@@ -89,9 +89,57 @@ pub fn export_blobs(
     })
 }
 
-/// Operator summary of a database (manifest version and counts).
-pub fn db_info(db_path: &Path) -> anyhow::Result<DbInfo> {
-    Db::open(db_path)?.info()
+/// Operator summary of a database (manifest version and counts). Kfrag counts are included
+/// when the kfrag database exists.
+pub fn db_info(db_path: &Path, kfrag_db: &Path) -> anyhow::Result<DbInfo> {
+    Db::open_with_kfrags(db_path, kfrag_db)?.info()
+}
+
+/// Result of importing a root kfrag reissue.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImportResult {
+    pub version: u64,
+    /// kfrags stored (active memberships).
+    pub stored: usize,
+    /// kfrags skipped because the membership isn't active on this server (for example left).
+    pub skipped: usize,
+}
+
+/// Stores root-reissued kfrags (`cipherloop-root reissue-kfrags`) after the local kfrag
+/// database was lost. Runs on the server host while the server is stopped (enforced by the
+/// serving lock). The reissue must be signed by the pinned root and bound to the current
+/// manifest; only memberships active on this server get a kfrag.
+pub fn import_kfrags(
+    db_path: &Path,
+    kfrag_db: &Path,
+    root_pk: &[u8; 32],
+    reissue: &KfragReissue,
+) -> anyhow::Result<ImportResult> {
+    let mut db = Db::open_for_import(db_path, kfrag_db)?;
+    let current = db
+        .current_manifest()?
+        .ok_or_else(|| anyhow::anyhow!("no manifest applied yet: nothing to import kfrags for"))?;
+    if reissue.manifest_version != current.version {
+        let hint = if reissue.manifest_version > current.version {
+            "upload the missing update packages first"
+        } else {
+            "run `cipherloop-root reissue-kfrags` again"
+        };
+        anyhow::bail!(
+            "the reissue is for manifest version {}, but the server is at version {}: {hint}",
+            reissue.manifest_version,
+            current.version
+        );
+    }
+    reissue
+        .verify(root_pk, &current)
+        .map_err(|e| anyhow::anyhow!("invalid kfrag reissue: {e}"))?;
+    let stored = db.store_kfrags(&reissue.kfrags)?;
+    Ok(ImportResult {
+        version: current.version,
+        stored,
+        skipped: reissue.kfrags.len() - stored,
+    })
 }
 
 /// Reads pending leave requests for the root (`cipherloop-root group apply-leaves`).
@@ -215,6 +263,26 @@ async fn admin_update(
     let pkg: UpdatePackage = serde_json::from_slice(&body).map_err(bad_request)?;
     let mut db = st.db();
     let current = db.current_manifest().map_err(internal)?;
+    // Re-uploading the current package completes its kfrag step if the server crashed between
+    // committing the membership state and storing the kfrags.
+    if let Some(c) = &current
+        && pkg.manifest.version == c.version
+        && pkg.manifest.hash() == c.hash()
+    {
+        let prev = match c.version {
+            1 => None,
+            v => db.manifest(v - 1).map_err(internal)?,
+        };
+        pkg.verify(&st.cfg.root_pk, prev.as_ref())
+            .map_err(bad_request)?;
+        let stored = db.store_kfrags(&pkg.kfrags).map_err(internal)?;
+        tracing::info!(
+            version = c.version,
+            stored,
+            "re-applied kfrags of the current update"
+        );
+        return Ok(Json(UpdateResponse { version: c.version }));
+    }
     pkg.verify(&st.cfg.root_pk, current.as_ref()).map_err(|e| {
         let code = match &current {
             Some(c) if pkg.manifest.version <= c.version => StatusCode::CONFLICT,

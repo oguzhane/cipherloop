@@ -25,6 +25,8 @@ jobs:
         run: cargo test --workspace --lib --bins
       - name: End-to-end tests (in-process)
         run: cargo e2e
+      - name: Install sqlite3
+        run: sudo apt-get update && sudo apt-get install -y sqlite3
       - name: End-to-end tests (CLI smoke)
         run: scripts/e2e-cli.sh
 

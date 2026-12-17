@@ -23,7 +23,7 @@ secret key.
 |---|---|---|
 | Root (air-gapped) | Ed25519 root key; Umbral signer key; one Umbral group secret key `gsk` per group (stored as seeds inside the encrypted state file) | the manifest |
 | Machine | Ed25519 identity key; Umbral receiving key (stored as seeds in `keys.json`, mode 0600, optionally passphrase-encrypted) | pinned root Ed25519 public key; its own verified group and membership certificates; highest `gversion` seen per group |
-| Server | **none** | manifests, certificates, kfrags, blobs |
+| Server | **none** | `server.db`: manifests, certificates, blobs (backed up); local-only: kfrags, nonces |
 
 - Umbral secret keys are derived from 32-byte seeds with `SecretKeyFactory::make_key(label)`:
   - group key: `cipherloop/v1/group`
@@ -123,6 +123,13 @@ payload = AES-256-GCM(DEK, data, aad = Enc("…/payload", blob_id, group, sender
   - nonces already used (remembered for 900 s);
   - unknown or revoked machines.
 
+### Kfrag reissue
+`{manifest_version, manifest_hash, kfrags: [{group, machine_id, kfrag}], root_sig}`.
+- `root_sig = Ed25519(Enc("…/kfrag-reissue", manifest_version, manifest_hash, kfrag_bundle_hash(kfrags)))`.
+- The kfrags are fresh, for **every** membership of that manifest.
+- It's accepted only while that manifest is current.
+- The server stores kfrags only for memberships it considers active.
+
 ### Leave request
 `{group, machine_id, ts, sig = Ed25519(Enc("…/leave", group, machine_id, ts))}`. It is portable,
 so the root can verify it offline.
@@ -191,6 +198,13 @@ so the root can verify it offline.
 - With `share_history` on, the member can read all blobs of the group; with it off, only blobs
   stored after the server applied the membership.
 
+**Losing the kfrag database** (for example after restoring `server.db` on a new host)
+- Nobody can read until kfrags are back: the server has nothing to re-encrypt with.
+- The root runs `reissue-kfrags`, producing fresh kfrags for the current manifest. On the
+  server host, with the server stopped, the operator runs `cipherloop-server import-kfrags`.
+- Removed members aren't in the manifest, so they get nothing. Members who left are skipped by
+  the server.
+
 **Disaster recovery**
 - `cipherloop-server export` writes blobs only (no kfrags), or the operator copies the database.
 - The data goes to the root by USB, where `cipherloop-root recover` verifies sender signatures and
@@ -201,7 +215,7 @@ so the root can verify it offline.
 
 | Method & path | Auth | Purpose |
 |---|---|---|
-| `POST /v1/admin/update` | root signature | apply an update package (409 for stale versions) |
+| `POST /v1/admin/update` | root signature | apply an update package (409 for older versions; re-uploading the current one re-applies its kfrags) |
 | `GET /v1/me` | machine | the caller's own groups: group and membership certificates |
 | `POST /v1/blobs` | machine, active member | store a blob (201; 403 for non-members; 409 if the id exists in the group) |
 | `GET /v1/groups/{g}/blobs/{id}` | machine, active member + history policy | blob plus cfrag (404 otherwise; membership is checked before the lookup) |
@@ -218,7 +232,8 @@ The server speaks plain HTTP. Put a TLS-terminating proxy in front of it in prod
 
 | Adversary | Outcome |
 |---|---|
-| Server alone (database, memory, logs) | Learns nothing: no secret keys; kfrags and capsules do not decrypt |
+| Server alone (databases, memory, logs) | Learns nothing: no secret keys; kfrags and capsules do not decrypt |
+| Backup of `server.db`, even with a removed member's key | Decrypts nothing: backups contain no kfrags |
 | Removed or left member, with its own key and a copy of the database taken after removal | Cannot decrypt: its kfrag is gone, and other members' kfrags only re-encrypt to their keys |
 | Non-member machine | Denied by the server and has no kfrag |
 | Leaked DEK | One blob |
@@ -236,11 +251,9 @@ The server speaks plain HTTP. Put a TLS-terminating proxy in front of it in prod
 
 **Out of scope:**
 - A dishonest server that kept a removed member's kfrag.
-- **Backups of `server.db`** (for example continuous Litestream replication) contain removed
-  members' kfrags for their retention window. A removed member who obtains such a backup can
-  decrypt every blob in it, including blobs stored after the removal. This is an accepted risk:
-  keep retention short, and encrypt and restrict the backups (see `backup.md`). Request nonces
-  are kept in a separate, never-backed-up database.
+- Backups of `server.db` contain ciphertext and metadata, but **no kfrags**: kfrags and request
+  nonces live in separate, local-only databases that are never backed up. After a loss of the
+  kfrag database the root reissues kfrags for current members (see `backup.md`).
 - The server database together with an active member's key: exposes that member's groups.
 - Data a member already decrypted.
 - Metadata visible to the server (sizes, timing, group names, access patterns).

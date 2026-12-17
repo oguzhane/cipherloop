@@ -3,9 +3,10 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
+use cipherloop_core::manifest::KfragReissue;
 use cipherloop_server::{
-    AppState, Config, Db, DbOptions, db_info, default_nonce_path, export_blobs, export_leaves,
-    router,
+    AppState, Config, Db, DbOptions, db_info, default_kfrag_path, default_nonce_path, export_blobs,
+    export_leaves, import_kfrags, router,
 };
 use clap::{Parser, Subcommand};
 
@@ -36,6 +37,9 @@ enum Cmd {
         /// Local replay-protection database (never back it up). Default: <db stem>-nonces.db.
         #[arg(long, env = "CIPHERLOOP_NONCE_DB")]
         nonce_db: Option<PathBuf>,
+        /// Local re-encryption key database (never back it up). Default: <db stem>-kfrags.db.
+        #[arg(long, env = "CIPHERLOOP_KFRAG_DB")]
+        kfrag_db: Option<PathBuf>,
         /// Litestream replicates the database: leave WAL checkpointing to Litestream.
         #[arg(long, env = "CIPHERLOOP_LITESTREAM")]
         litestream: bool,
@@ -44,6 +48,23 @@ enum Cmd {
     Info {
         #[arg(long, env = "CIPHERLOOP_DB", default_value = "cipherloop.db")]
         db: PathBuf,
+        /// Default: <db stem>-kfrags.db. Kfrag counts are shown if it exists.
+        #[arg(long, env = "CIPHERLOOP_KFRAG_DB")]
+        kfrag_db: Option<PathBuf>,
+    },
+    /// Import root-reissued kfrags (`cipherloop-root reissue-kfrags`) after the kfrag database
+    /// was lost. Run on the server host with the server stopped.
+    ImportKfrags {
+        /// The reissue file written by the root.
+        file: PathBuf,
+        #[arg(long, env = "CIPHERLOOP_DB", default_value = "cipherloop.db")]
+        db: PathBuf,
+        /// Default: <db stem>-kfrags.db.
+        #[arg(long, env = "CIPHERLOOP_KFRAG_DB")]
+        kfrag_db: Option<PathBuf>,
+        /// File containing the hex Ed25519 root public key.
+        #[arg(long, env = "CIPHERLOOP_ROOT_PUB")]
+        root_pub: PathBuf,
     },
     /// Export blobs (ciphertext only, no keys) for offline recovery by the root.
     Export {
@@ -91,6 +112,7 @@ async fn main() -> Result<()> {
             root_pub,
             max_payload_mib,
             nonce_db,
+            kfrag_db,
             litestream,
         } => {
             let cfg = Config {
@@ -98,13 +120,16 @@ async fn main() -> Result<()> {
                 max_payload: max_payload_mib * 1024 * 1024,
             };
             let nonce_db = nonce_db.unwrap_or_else(|| default_nonce_path(&db));
+            let kfrag_db = kfrag_db.unwrap_or_else(|| default_kfrag_path(&db));
             let opts = DbOptions {
                 nonce_db: Some(nonce_db.clone()),
+                kfrag_db: Some(kfrag_db.clone()),
                 litestream,
             };
             let state = AppState::new(Db::open_for_serving(&db, &opts)?, cfg);
             tracing::info!(
                 db = %db.display(),
+                kfrag_db = %kfrag_db.display(),
                 nonce_db = %nonce_db.display(),
                 litestream,
                 "storage opened"
@@ -128,8 +153,9 @@ async fn main() -> Result<()> {
                 out.display()
             );
         }
-        Cmd::Info { db } => {
-            let i = db_info(&db)?;
+        Cmd::Info { db, kfrag_db } => {
+            let kfrag_db = kfrag_db.unwrap_or_else(|| default_kfrag_path(&db));
+            let i = db_info(&db, &kfrag_db)?;
             let version = i
                 .manifest_version
                 .map_or("none".to_owned(), |v| v.to_string());
@@ -137,6 +163,33 @@ async fn main() -> Result<()> {
             println!("groups\t{}", i.groups);
             println!("active_memberships\t{}", i.active_memberships);
             println!("blobs\t{}", i.blobs);
+            match (i.kfrags, i.missing_kfrags) {
+                (Some(k), Some(m)) => {
+                    println!("kfrags\t{k}");
+                    println!("missing_kfrags\t{m}");
+                }
+                _ => println!(
+                    "kfrags\tunknown (no kfrag database at {})",
+                    kfrag_db.display()
+                ),
+            }
+        }
+        Cmd::ImportKfrags {
+            file,
+            db,
+            kfrag_db,
+            root_pub,
+        } => {
+            let kfrag_db = kfrag_db.unwrap_or_else(|| default_kfrag_path(&db));
+            let reissue: KfragReissue = serde_json::from_slice(
+                &std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?,
+            )
+            .context("parsing the kfrag reissue")?;
+            let r = import_kfrags(&db, &kfrag_db, &read_root_pub(&root_pub)?, &reissue)?;
+            println!(
+                "manifest version {}: stored {} kfrag(s), skipped {} (not active on this server)",
+                r.version, r.stored, r.skipped
+            );
         }
         Cmd::Leaves { db, out } => {
             let leaves = export_leaves(&db)?;
