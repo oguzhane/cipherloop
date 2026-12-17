@@ -12,3 +12,4 @@ mod integrity;
 mod recovery;
 mod revocation;
 mod sharing;
+mod storage;

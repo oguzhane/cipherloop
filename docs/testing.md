@@ -7,9 +7,10 @@ cipherloop has three test layers. Each one is fast enough to run on every change
 | Unit | `#[cfg(test)]` modules in each crate | encodings, crypto wrappers, certificates, manifest rules, blob sealing, root state | `cargo test --workspace --lib --bins` |
 | End-to-end (in-process) | `crates/cipherloop-agent/tests/e2e/` | agents ↔ HTTP ↔ server ↔ SQLite, with the root library as the authority | `cargo e2e` |
 | CLI smoke | `scripts/e2e-cli.sh` | the real binaries, argument parsing, file formats, process boundaries | `scripts/e2e-cli.sh` |
+| Backup (Litestream) | `scripts/litestream-check.sh` | replication under load, restore, recovery and serving from a restored database | `LITESTREAM=… scripts/litestream-check.sh` (skips without Litestream) |
 
-`cargo test --workspace` runs the first two. CI (`.github/workflows/ci.yml`) runs all three,
-plus `cargo fmt --check` and `cargo clippy -D warnings`.
+`cargo test --workspace` runs the first two. CI (`.github/workflows/ci.yml`) runs all four
+(installing a pinned Litestream for the last), plus `cargo fmt --check` and `cargo clippy -D warnings`.
 
 ## End-to-end suite
 
@@ -27,6 +28,7 @@ One test binary (`tests/e2e/main.rs`), so linking happens once. There's one modu
 | `disclosure.rs` | `/v1/me` shows only the caller's groups; no manifest or leaves endpoint |
 | `auth.rs` | request signatures: skew window, nonce replay, path and body binding, unknown machines |
 | `recovery.rs` | offline recovery from an export or a database copy, tamper reporting, output path safety |
+| `storage.rs` | nonces kept out of `server.db`, replay protection via the nonce database, WAL checkpointing in default versus Litestream mode, `info` |
 
 ### The `World` fixture
 
@@ -73,7 +75,7 @@ async fn removed_member_loses_access() {
 
 ### Reliability and speed
 
-- The whole suite (40 tests) runs in about a second on a laptop and is stable across repeated
+- The whole suite (45 tests) runs in about a second on a laptop and is stable across repeated
   runs (`for i in $(seq 10); do cargo e2e -q; done`).
 - The suite was checked against deliberate regressions: keeping removed members' kfrags,
   ignoring the history rule, and skipping sender-certificate checks each made the targeted
@@ -96,3 +98,12 @@ and recovery from an export and from the database. It fails on the first unexpec
 prints the server log.
 
 `BIN_DIR=target/release scripts/e2e-cli.sh` tests prebuilt release binaries instead.
+
+## Litestream check
+
+`scripts/litestream-check.sh` exercises the backup path with the real Litestream binary and a
+local file replica. See [`backup.md`](backup.md#verification) for what it checks.
+
+The script's write load is modest, so it doesn't by itself prove the busy timeout is needed.
+That was measured separately: under Litestream with a tight insert loop, 36% of writes failed
+with no busy timeout and none failed with 5 s.

@@ -512,14 +512,25 @@ the 64 MiB default.
 
 ## 7. Storage
 
-### Connection settings (`Db::init`)
+The server uses two SQLite files:
+
+| File | Contents | Backed up |
+|---|---|---|
+| `server.db` (`--db`) | everything durable: manifests, machines, groups, memberships, kfrags, blobs, certificates, leaves | yes, with Litestream (see [`backup.md`](backup.md)) |
+| `<stem>-nonces.db` (`--nonce-db`) | recent request nonces only | no: ephemeral, written on every request |
+
+Serving instances open both (`Db::open_for_serving`). Offline commands (`export`, `leaves`,
+`info`) open only `server.db` (`Db::open`).
+
+### Connection settings (both files)
 
 | Setting | Why |
 |---|---|
+| `busy_timeout = 5 s` | wait instead of failing when another process (for example Litestream's checkpoint) briefly holds a lock |
 | `PRAGMA secure_delete = ON` | SQLite overwrites deleted content with zeros, so a removed member's kfrag doesn't survive in free pages |
 | `PRAGMA journal_mode = WAL` | write-ahead log: readers don't block writers; good durability |
 | `PRAGMA synchronous = FULL` | fsync on commit; committed changes survive power loss |
-| `wal_checkpoint(TRUNCATE)` after `apply_update` and `leave` | moves changes into the main file and truncates the WAL, so a deleted kfrag doesn't linger in the log |
+| `wal_checkpoint(TRUNCATE)` on `server.db` after `apply_update` and `leave` (skipped with `--litestream`, where Litestream owns checkpointing) | moves changes into the main file and truncates the WAL, so a deleted kfrag doesn't linger in the log |
 
 ### Schema
 
@@ -534,7 +545,6 @@ erDiagram
   group_certs { text grp PK  int gversion  text body }
   membership_certs { text grp PK  text machine PK  text body }
   leaves    { int id PK  text grp  text machine  text request  int created_at }
-  nonces    { text machine PK  text nonce PK  int ts }
   groups ||--o{ memberships : has
   machines ||--o{ memberships : "member of"
   memberships ||--o| kfrags : "active has one"
@@ -555,7 +565,7 @@ erDiagram
 | `membership_certs` | the root-signed `MembershipCert` per (group, machine). Kept after removal | `apply_update` | `get_me` |
 | `blobs` | encrypted blobs (see below) | `put_blob` | `get_blob`, `list_blobs`, `export` |
 | `leaves` | signed leave requests | `leave` | `cipherloop-server leaves` (operator CLI) |
-| `nonces` | recently used request nonces | `authenticate` | `authenticate` |
+| `nonces` (in the nonce database) | recently used request nonces | `authenticate` | `authenticate` |
 
 ### The `blobs` table
 
@@ -714,6 +724,9 @@ cipherloop-server serve  --bind <addr>     (env CIPHERLOOP_BIND, default 127.0.0
                          --db <path>       (env CIPHERLOOP_DB,   default cipherloop.db)
                          --root-pub <file> (env CIPHERLOOP_ROOT_PUB, hex Ed25519 root public key)
                          --max-payload-mib <n> (default 64)
+                         --nonce-db <path> (env CIPHERLOOP_NONCE_DB, default <db stem>-nonces.db)
+                         --litestream      (env CIPHERLOOP_LITESTREAM; Litestream owns WAL checkpoints)
+cipherloop-server info   --db <path>       (manifest version, groups, active memberships, blobs)
 cipherloop-server export --db <path> [--group g] [--since unix_ts] [--ids id...] --out <file>
 cipherloop-server leaves --db <path> --out <file>     (member-signed leave requests for the root)
 ```
@@ -751,8 +764,10 @@ cipherloop-server leaves --db <path> --out <file>     (member-signed leave reque
 - Availability.
 - Not handing a member's kfrag to someone who also holds that member's key.
 
-**Backups:** a backup taken before a removal still contains that member's kfrag. Encrypt server
-backups and expire them.
+**Backups:** a backup taken before a removal still contains that member's kfrag. With continuous
+replication (Litestream) this holds for the whole retention window, and a removed member who
+obtains such a backup can decrypt every blob in it. Keep retention short, and encrypt and
+restrict the backups (see [`backup.md`](backup.md)).
 
 **Metadata visible to the server:** group names, machine ids, blob sizes, timing, and who reads
 what.
@@ -791,3 +806,5 @@ Server behaviour is exercised end to end in `crates/cipherloop-agent/tests/e2e/`
 | Stale or tampered packages | 409 for a stale version; 400 for a tampered manifest; a server holding only older packages is rejected by agents (per-group rollback) |
 | `request_authentication` test | skew rejection, nonce replay rejection, missing headers, unknown machine |
 | Export | `export_blobs` feeds root recovery; recovery from a raw database copy |
+| Storage split | `server.db` holds no nonces; replay protection works through the nonce database; the WAL is truncated after a removal by default and left to Litestream with `--litestream`; `info` reports version and counts |
+| Litestream (`scripts/litestream-check.sh`) | real replication under concurrent writes, restore, root recovery and serving from the restored database |

@@ -30,8 +30,8 @@ use cipherloop_core::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use db::Db;
 use db::MembershipState;
+pub use db::{Db, DbInfo, DbOptions, default_nonce_path};
 
 /// Server configuration.
 #[derive(Clone, Debug)]
@@ -87,6 +87,11 @@ pub fn export_blobs(
         exported_at: now_unix(),
         blobs: db.export_blobs(group, since, ids)?,
     })
+}
+
+/// Operator summary of a database (manifest version and counts).
+pub fn db_info(db_path: &Path) -> anyhow::Result<DbInfo> {
+    Db::open(db_path)?.info()
 }
 
 /// Reads pending leave requests for the root (`cipherloop-root group apply-leaves`).

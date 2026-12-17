@@ -1,6 +1,10 @@
 //! SQLite storage. The server stores only public material: manifests, kfrags and ciphertexts.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use cipherloop_core::{
@@ -78,6 +82,11 @@ CREATE TABLE IF NOT EXISTS leaves (
     request    TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+";
+
+/// Replay-protection state lives in its own, local-only database: it is ephemeral, written on
+/// every request, and must not be part of backups (see docs/backup.md).
+const NONCE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS nonces (
     machine TEXT NOT NULL,
     nonce   TEXT NOT NULL,
@@ -85,6 +94,37 @@ CREATE TABLE IF NOT EXISTS nonces (
     PRIMARY KEY (machine, nonce)
 );
 ";
+
+/// How long a write waits for a lock (for example Litestream's checkpoint) before failing.
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Storage options for a serving instance.
+#[derive(Clone, Debug, Default)]
+pub struct DbOptions {
+    /// Path of the local nonce database. Defaults to [`default_nonce_path`].
+    pub nonce_db: Option<PathBuf>,
+    /// Litestream owns WAL checkpointing of the main database: the server never checkpoints it.
+    pub litestream: bool,
+}
+
+/// `<dir>/<stem>-nonces.db` next to the main database.
+pub fn default_nonce_path(db: &Path) -> PathBuf {
+    let stem = db
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cipherloop");
+    db.with_file_name(format!("{stem}-nonces.db"))
+}
+
+/// Summary used by operators, for example to find which update packages to re-upload after a
+/// restore.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DbInfo {
+    pub manifest_version: Option<u64>,
+    pub groups: u64,
+    pub active_memberships: u64,
+    pub blobs: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MembershipState {
@@ -130,35 +170,79 @@ pub struct StoredBlob {
 
 pub struct Db {
     conn: Connection,
+    /// Local nonce database; only serving instances open it.
+    nonces: Option<Connection>,
+    litestream: bool,
+}
+
+fn open_conn(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    // secure_delete overwrites deleted rows (e.g. kfrags of removed members) with zeros.
+    conn.execute_batch(
+        "PRAGMA secure_delete = ON;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;",
+    )?;
+    Ok(conn)
 }
 
 impl Db {
+    /// Opens the main database for offline tools (export, leaves, info): no nonce database.
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::init(conn)
-    }
-
-    pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
-    }
-
-    fn init(conn: Connection) -> Result<Self> {
-        // secure_delete overwrites deleted rows (e.g. kfrags of removed members) with zeros.
-        conn.execute_batch(
-            "PRAGMA secure_delete = ON;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;",
-        )?;
+        let conn = open_conn(path)?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            nonces: None,
+            litestream: false,
+        })
+    }
+
+    /// Opens the main database and the local nonce database for a serving instance.
+    pub fn open_for_serving(path: &Path, opts: &DbOptions) -> Result<Self> {
+        let mut db = Self::open(path)?;
+        let nonce_path = opts
+            .nonce_db
+            .clone()
+            .unwrap_or_else(|| default_nonce_path(path));
+        if nonce_path == path {
+            bail!(
+                "the nonce database must be a separate file from {}",
+                path.display()
+            );
+        }
+        let nonces = open_conn(&nonce_path)?;
+        nonces.execute_batch(NONCE_SCHEMA)?;
+        db.nonces = Some(nonces);
+        db.litestream = opts.litestream;
+        Ok(db)
     }
 
     /// Flushes the WAL into the main file and truncates it, so deleted key material does not
-    /// linger in the log.
+    /// linger in the local log. Skipped when Litestream owns checkpointing: an application
+    /// checkpoint would race Litestream (blocked by its read lock, or forcing a new snapshot).
     fn checkpoint(&self) -> Result<()> {
+        if self.litestream {
+            return Ok(());
+        }
         self.conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
+    }
+
+    pub fn info(&self) -> Result<DbInfo> {
+        let count = |sql: &str| -> Result<u64> { Ok(self.conn.query_row(sql, [], |r| r.get(0))?) };
+        Ok(DbInfo {
+            manifest_version: self.conn.query_row(
+                "SELECT max(version) FROM manifests",
+                [],
+                |r| r.get(0),
+            )?,
+            groups: count("SELECT count(*) FROM groups")?,
+            active_memberships: count("SELECT count(*) FROM memberships WHERE state = 'active'")?,
+            blobs: count("SELECT count(*) FROM blobs")?,
+        })
     }
 
     // ---------- manifests ----------
@@ -494,9 +578,12 @@ impl Db {
         ts: u64,
         expire_before: u64,
     ) -> Result<bool> {
-        self.conn
-            .execute("DELETE FROM nonces WHERE ts < ?1", [expire_before])?;
-        let n = self.conn.execute(
+        let conn = self
+            .nonces
+            .as_ref()
+            .ok_or_else(|| anyhow!("nonce database not open (use Db::open_for_serving)"))?;
+        conn.execute("DELETE FROM nonces WHERE ts < ?1", [expire_before])?;
+        let n = conn.execute(
             "INSERT OR IGNORE INTO nonces (machine, nonce, ts) VALUES (?1, ?2, ?3)",
             params![machine, nonce, ts],
         )?;
@@ -583,4 +670,90 @@ fn upsert_membership(
         params![grp, machine, state.as_str(), access_from_seq],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn busy_timeout(c: &Connection) -> i64 {
+        c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn has_table(c: &Connection, name: &str) -> bool {
+        c.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    }
+
+    #[test]
+    fn nonce_database_path_is_a_sibling_file() {
+        assert_eq!(
+            default_nonce_path(Path::new("/var/lib/cl/server.db")),
+            Path::new("/var/lib/cl/server-nonces.db")
+        );
+        assert_eq!(
+            default_nonce_path(Path::new("cipherloop.db")),
+            Path::new("cipherloop-nonces.db")
+        );
+    }
+
+    #[test]
+    fn nonces_live_only_in_the_local_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.db");
+        let db = Db::open_for_serving(&path, &DbOptions::default()).unwrap();
+        let nonces = db.nonces.as_ref().unwrap();
+        assert!(
+            !has_table(&db.conn, "nonces"),
+            "the replicated database holds no nonces"
+        );
+        assert!(has_table(nonces, "nonces"));
+        assert!(dir.path().join("server-nonces.db").exists());
+        assert!(db.use_nonce("m1", "n", 10, 0).unwrap());
+        assert!(!db.use_nonce("m1", "n", 10, 0).unwrap(), "replay rejected");
+    }
+
+    #[test]
+    fn both_connections_wait_for_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_for_serving(&dir.path().join("s.db"), &DbOptions::default()).unwrap();
+        let ms = BUSY_TIMEOUT.as_millis() as i64;
+        assert_eq!(busy_timeout(&db.conn), ms);
+        assert_eq!(busy_timeout(db.nonces.as_ref().unwrap()), ms);
+    }
+
+    #[test]
+    fn offline_tools_do_not_open_the_nonce_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.db");
+        let db = Db::open(&path).unwrap();
+        assert!(db.use_nonce("m1", "n", 1, 0).is_err());
+        assert!(!dir.path().join("server-nonces.db").exists());
+        assert_eq!(
+            db.info().unwrap(),
+            DbInfo {
+                manifest_version: None,
+                groups: 0,
+                active_memberships: 0,
+                blobs: 0
+            }
+        );
+    }
+
+    #[test]
+    fn nonce_database_must_be_a_separate_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.db");
+        let opts = DbOptions {
+            nonce_db: Some(path.clone()),
+            litestream: false,
+        };
+        assert!(Db::open_for_serving(&path, &opts).is_err());
+    }
 }

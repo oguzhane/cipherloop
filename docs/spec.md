@@ -235,8 +235,12 @@ The server speaks plain HTTP. Put a TLS-terminating proxy in front of it in prod
 - Availability (reads need the server).
 
 **Out of scope:**
-- A dishonest server that kept a removed member's kfrag. Server backups taken before a removal
-  contain that kfrag, so encrypt them and expire them.
+- A dishonest server that kept a removed member's kfrag.
+- **Backups of `server.db`** (for example continuous Litestream replication) contain removed
+  members' kfrags for their retention window. A removed member who obtains such a backup can
+  decrypt every blob in it, including blobs stored after the removal. This is an accepted risk:
+  keep retention short, and encrypt and restrict the backups (see `backup.md`). Request nonces
+  are kept in a separate, never-backed-up database.
 - The server database together with an active member's key: exposes that member's groups.
 - Data a member already decrypted.
 - Metadata visible to the server (sizes, timing, group names, access patterns).

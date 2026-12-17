@@ -110,8 +110,10 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
 - **Root state:** `root.clr` holds every group secret. Keep it air-gapped, with at least two
   encrypted offline backups. Losing it makes recovery impossible.
 - **Machine keys:** set `CIPHERLOOP_AGENT_PASSPHRASE` at `init` to encrypt them at rest.
-- **Server backups:** a backup taken before a removal still contains that member's kfrag.
-  Encrypt server backups and expire them.
+- **Server backups:** back up `server.db` with Litestream (run the server with `--litestream`;
+  never back up `server-nonces.db`). Backups contain removed members' kfrags for their
+  retention window, so keep retention short and encrypt and restrict the bucket. See
+  [`docs/backup.md`](docs/backup.md).
 - **Blob ids are metadata:** the server sees them in plaintext, so don't put secrets in ids.
 - **Clocks:** machines must be within ±5 minutes of the server (request signatures).
 - **Status:** this is a reference implementation. Get an independent cryptographic review before
@@ -125,4 +127,5 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
 | [`docs/core-architecture.md`](docs/core-architecture.md) | core crate design, every cryptographic term, glossary |
 | [`docs/server-architecture.md`](docs/server-architecture.md) | server internals, storage, wire format |
 | [`docs/agent-architecture.md`](docs/agent-architecture.md) | machine agent: keys, verification, operations, CLI |
+| [`docs/backup.md`](docs/backup.md) | Litestream backups: what is replicated, the kfrag risk, settings, restore runbook |
 | [`docs/testing.md`](docs/testing.md) | test layers, the end-to-end harness, conventions, CLI smoke test |

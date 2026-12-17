@@ -19,7 +19,7 @@ use cipherloop_core::{
     now_unix, request,
 };
 use cipherloop_root::RootState;
-use cipherloop_server::{AppState, Config, Db, router};
+use cipherloop_server::{AppState, Config, Db, DbOptions, router};
 use reqwest::{Method, StatusCode};
 
 pub const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
@@ -63,10 +63,15 @@ pub struct Server {
 
 impl Server {
     pub async fn start(root_pk: [u8; 32], max_payload: usize) -> Server {
+        Self::start_with(root_pk, max_payload, DbOptions::default()).await
+    }
+
+    pub async fn start_with(root_pk: [u8; 32], max_payload: usize, opts: DbOptions) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("server.db");
+        let db = Db::open_for_serving(&db_path, &opts).unwrap();
         let state = AppState::new(
-            Db::open(&db_path).unwrap(),
+            db,
             Config {
                 root_pk,
                 max_payload,
@@ -101,8 +106,21 @@ impl World {
     }
 
     pub async fn with_max_payload(max_payload: usize) -> Self {
+        Self::with_options(max_payload, DbOptions::default()).await
+    }
+
+    /// Server in Litestream mode (no application WAL checkpoints on the main database).
+    pub async fn litestream() -> Self {
+        let opts = DbOptions {
+            nonce_db: None,
+            litestream: true,
+        };
+        Self::with_options(DEFAULT_MAX_PAYLOAD, opts).await
+    }
+
+    pub async fn with_options(max_payload: usize, opts: DbOptions) -> Self {
         let root = RootState::init();
-        let server = Server::start(root.root_public_key(), max_payload).await;
+        let server = Server::start_with(root.root_public_key(), max_payload, opts).await;
         let mut w = World {
             root,
             server,
@@ -240,6 +258,10 @@ impl World {
     /// Opens a second connection to the live server database (WAL allows concurrent access).
     pub fn db(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(&self.server.db_path).unwrap()
+    }
+
+    pub fn nonce_db_path(&self) -> PathBuf {
+        cipherloop_server::default_nonce_path(&self.server.db_path)
     }
 
     /// Raw bytes of the database file and its write-ahead log.

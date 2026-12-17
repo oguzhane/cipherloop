@@ -3,7 +3,10 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
-use cipherloop_server::{AppState, Config, Db, export_blobs, export_leaves, router};
+use cipherloop_server::{
+    AppState, Config, Db, DbOptions, db_info, default_nonce_path, export_blobs, export_leaves,
+    router,
+};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -30,6 +33,17 @@ enum Cmd {
         root_pub: PathBuf,
         #[arg(long, default_value_t = 64)]
         max_payload_mib: usize,
+        /// Local replay-protection database (never back it up). Default: <db stem>-nonces.db.
+        #[arg(long, env = "CIPHERLOOP_NONCE_DB")]
+        nonce_db: Option<PathBuf>,
+        /// Litestream replicates the database: leave WAL checkpointing to Litestream.
+        #[arg(long, env = "CIPHERLOOP_LITESTREAM")]
+        litestream: bool,
+    },
+    /// Show the manifest version and counts (for example after a restore).
+    Info {
+        #[arg(long, env = "CIPHERLOOP_DB", default_value = "cipherloop.db")]
+        db: PathBuf,
     },
     /// Export blobs (ciphertext only, no keys) for offline recovery by the root.
     Export {
@@ -76,12 +90,25 @@ async fn main() -> Result<()> {
             db,
             root_pub,
             max_payload_mib,
+            nonce_db,
+            litestream,
         } => {
             let cfg = Config {
                 root_pk: read_root_pub(&root_pub)?,
                 max_payload: max_payload_mib * 1024 * 1024,
             };
-            let state = AppState::new(Db::open(&db)?, cfg);
+            let nonce_db = nonce_db.unwrap_or_else(|| default_nonce_path(&db));
+            let opts = DbOptions {
+                nonce_db: Some(nonce_db.clone()),
+                litestream,
+            };
+            let state = AppState::new(Db::open_for_serving(&db, &opts)?, cfg);
+            tracing::info!(
+                db = %db.display(),
+                nonce_db = %nonce_db.display(),
+                litestream,
+                "storage opened"
+            );
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!("listening on http://{bind} (terminate TLS in front of this server)");
             axum::serve(listener, router(state)).await?;
@@ -100,6 +127,16 @@ async fn main() -> Result<()> {
                 export.blobs.len(),
                 out.display()
             );
+        }
+        Cmd::Info { db } => {
+            let i = db_info(&db)?;
+            let version = i
+                .manifest_version
+                .map_or("none".to_owned(), |v| v.to_string());
+            println!("manifest_version\t{version}");
+            println!("groups\t{}", i.groups);
+            println!("active_memberships\t{}", i.active_memberships);
+            println!("blobs\t{}", i.blobs);
         }
         Cmd::Leaves { db, out } => {
             let leaves = export_leaves(&db)?;
