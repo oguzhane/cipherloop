@@ -62,7 +62,7 @@ expect_fail_with() {
   case "$out" in *"$pattern"*) ;; *) fail "expected '$pattern' from: $* (got: $out)" ;; esac
 }
 start_server() {
-  "$SERVER" serve --bind "127.0.0.1:$PORT" --db "$1" --root-pub root.pub "${@:2}" >>server.log 2>&1 &
+  "$SERVER" serve --bind "127.0.0.1:$PORT" --db "$1" --root-pub root.pub --allow-plain-http "${@:2}" >>server.log 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 1 50); do curl -fs "$URL/v1/health" >/dev/null 2>&1 && return; sleep 0.1; done
   fail "server did not start"

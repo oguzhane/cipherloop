@@ -58,7 +58,8 @@ server accepts a package with the same version and hash idempotently.
 ## Server settings
 
 ```sh
-cipherloop-server serve --db /var/lib/cipherloop/server.db --root-pub root.pub --litestream
+cipherloop-server serve --db /var/lib/cipherloop/server.db --root-pub root.pub --litestream \
+  --tls-cert cert.pem --tls-key key.pem
 ```
 
 | Setting | Why |

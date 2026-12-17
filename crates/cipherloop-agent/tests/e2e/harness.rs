@@ -11,7 +11,9 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use cipherloop_agent::{Agent, Identity, LocalState, http_status, upload_update, write_private};
+use cipherloop_agent::{
+    Agent, Identity, LocalState, http_status, upload_update_with, write_private,
+};
 use cipherloop_core::{
     blob::Blob,
     cert::MembershipCert,
@@ -20,7 +22,7 @@ use cipherloop_core::{
     now_unix, request,
 };
 use cipherloop_root::RootState;
-use cipherloop_server::{AppState, Config, Db, DbOptions, ImportResult, router};
+use cipherloop_server::{AppState, Config, Db, DbOptions, ImportResult, Tls, router, serve_tls};
 use reqwest::{Method, StatusCode};
 use tokio::{sync::oneshot, task::JoinHandle};
 
@@ -70,6 +72,11 @@ pub struct Server {
     socket: std::net::TcpListener,
     cfg: Config,
     opts: DbOptions,
+    /// Serve HTTPS with this certificate instead of plain HTTP.
+    pub tls: Option<Tls>,
+    /// Agents and the admin upload skip TLS certificate verification (a TLS server's
+    /// certificate is self-signed or from a test CA).
+    pub insecure_skip_tls_verify: bool,
     running: Option<Running>,
     _dir: tempfile::TempDir,
 }
@@ -80,12 +87,32 @@ impl Server {
     }
 
     pub async fn start_with(root_pk: [u8; 32], max_payload: usize, opts: DbOptions) -> Server {
+        Self::start_inner(root_pk, max_payload, opts, None)
+    }
+
+    /// HTTPS server on 127.0.0.1 with `tls`; agents skip certificate verification.
+    pub async fn start_tls(root_pk: [u8; 32], tls: Tls) -> Server {
+        Self::start_inner(
+            root_pk,
+            DEFAULT_MAX_PAYLOAD,
+            DbOptions::default(),
+            Some(tls),
+        )
+    }
+
+    fn start_inner(
+        root_pk: [u8; 32],
+        max_payload: usize,
+        opts: DbOptions,
+        tls: Option<Tls>,
+    ) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let addr = socket.local_addr().unwrap();
+        let scheme = if tls.is_some() { "https" } else { "http" };
         let mut server = Server {
-            url: format!("http://{addr}"),
+            url: format!("{scheme}://{addr}"),
             db_path: dir.path().join("server.db"),
             socket,
             cfg: Config {
@@ -93,6 +120,8 @@ impl Server {
                 max_payload,
             },
             opts,
+            insecure_skip_tls_verify: tls.is_some(),
+            tls,
             running: None,
             _dir: dir,
         };
@@ -107,14 +136,27 @@ impl Server {
         let weak = Arc::downgrade(&state);
         let app = router(state);
         let (tx, rx) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
+        let task = match self.tls.clone() {
+            None => tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = rx.await;
+                    })
+                    .await
+                    .unwrap()
+            }),
+            Some(tls) => tokio::spawn(async move {
+                let handle = axum_server::Handle::new();
+                let stopper = handle.clone();
+                tokio::spawn(async move {
                     let _ = rx.await;
-                })
-                .await
-                .unwrap()
-        });
+                    stopper.graceful_shutdown(None);
+                });
+                serve_tls(listener.into_std().unwrap(), app, &tls, handle)
+                    .await
+                    .unwrap()
+            }),
+        };
         self.running = Some(Running {
             shutdown: tx,
             task,
@@ -182,6 +224,17 @@ impl World {
     pub async fn with_options(max_payload: usize, opts: DbOptions) -> Self {
         let root = RootState::init();
         let server = Server::start_with(root.root_public_key(), max_payload, opts).await;
+        Self::from_parts(root, server).await
+    }
+
+    /// HTTPS server with `tls`; agents and uploads skip certificate verification.
+    pub async fn tls(tls: Tls) -> Self {
+        let root = RootState::init();
+        let server = Server::start_tls(root.root_public_key(), tls).await;
+        Self::from_parts(root, server).await
+    }
+
+    async fn from_parts(root: RootState, server: Server) -> Self {
         let mut w = World {
             root,
             server,
@@ -218,7 +271,9 @@ impl World {
     /// Root exports the next package and the admin uploads it.
     pub async fn publish(&mut self) -> UpdatePackage {
         let pkg = self.root.export().unwrap();
-        let v = upload_update(&self.server.url, &pkg).await.unwrap();
+        let v = upload_update_with(&self.server.url, self.server.insecure_skip_tls_verify, &pkg)
+            .await
+            .unwrap();
         assert_eq!(v, pkg.manifest.version);
         self.packages.push(pkg.clone());
         pkg
@@ -272,6 +327,7 @@ impl World {
                 server: String::new(),
                 root_pk: self.root_pk(),
                 groups: Default::default(),
+                insecure_skip_tls_verify: self.server.insecure_skip_tls_verify,
             },
         };
         st.server = url.to_owned();

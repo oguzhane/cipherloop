@@ -14,3 +14,4 @@ mod recovery;
 mod revocation;
 mod sharing;
 mod storage;
+mod tls;

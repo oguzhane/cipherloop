@@ -30,6 +30,8 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+axum-server.workspace = true
+rcgen.workspace = true
 age-core.workspace = true
 cipherloop-root.workspace = true
 cipherloop-server.workspace = true

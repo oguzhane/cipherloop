@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 use cipherloop_agent::{
     AgeWrap, Agent, KeyOptions, disable_core_dumps, parse_root_pub, protect_keys,
-    terminal_available, upload_update, write_private,
+    terminal_available, upload_update_with, write_private,
 };
 use cipherloop_core::manifest::UpdatePackage;
 use clap::{Args, Parser, Subcommand};
@@ -38,6 +38,11 @@ enum Cmd {
         /// Where to write the enrollment request.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Do not validate the server's TLS certificate at all (for example a self-signed one).
+        /// Traffic is still encrypted, but anyone on the network path can impersonate the
+        /// server. Stored in the agent's state.
+        #[arg(long)]
+        insecure_skip_tls_verify: bool,
         #[command(flatten)]
         age: AgeArgs,
     },
@@ -89,6 +94,9 @@ enum Cmd {
         package: PathBuf,
         #[arg(long)]
         server: String,
+        /// Do not validate the server's TLS certificate at all (for example a self-signed one).
+        #[arg(long)]
+        insecure_skip_tls_verify: bool,
     },
 }
 
@@ -139,6 +147,12 @@ fn key_options() -> KeyOptions {
     }
 }
 
+fn warn_insecure(insecure_skip_tls_verify: bool) {
+    if insecure_skip_tls_verify {
+        eprintln!("warning: the server's TLS certificate is not verified");
+    }
+}
+
 fn home(cli: &Cli) -> Result<PathBuf> {
     match &cli.home {
         Some(h) => Ok(h.clone()),
@@ -155,9 +169,15 @@ async fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     let keys = key_options();
-    if let Cmd::Upload { package, server } = &cli.cmd {
+    if let Cmd::Upload {
+        package,
+        server,
+        insecure_skip_tls_verify,
+    } = &cli.cmd
+    {
         let pkg: UpdatePackage = serde_json::from_slice(&std::fs::read(package)?)?;
-        let v = upload_update(server, &pkg).await?;
+        warn_insecure(*insecure_skip_tls_verify);
+        let v = upload_update_with(server, *insecure_skip_tls_verify, &pkg).await?;
         println!("server applied manifest v{v}");
         return Ok(());
     }
@@ -167,12 +187,22 @@ async fn main() -> Result<()> {
         server,
         root_pub,
         out,
+        insecure_skip_tls_verify,
         age,
     } = &cli.cmd
     {
         let root_pk = parse_root_pub(&std::fs::read_to_string(root_pub)?)?;
+        warn_insecure(*insecure_skip_tls_verify);
         let wrap = age.wrap();
-        let agent = Agent::init(&home, id, server, root_pk, &keys, Some(&wrap))?;
+        let agent = Agent::init(
+            &home,
+            id,
+            server,
+            root_pk,
+            &keys,
+            Some(&wrap),
+            *insecure_skip_tls_verify,
+        )?;
         let req = agent.identity().enroll_request();
         let out = out
             .clone()

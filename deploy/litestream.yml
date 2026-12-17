@@ -1,7 +1,8 @@
 # Litestream (v0.5.x) configuration for the cipherloop server. See docs/backup.md.
 #
 # Run the server with `--litestream` so it leaves WAL checkpointing of server.db to Litestream:
-#   cipherloop-server serve --db /var/lib/cipherloop/server.db --root-pub root.pub --litestream
+#   cipherloop-server serve --db /var/lib/cipherloop/server.db --root-pub root.pub --litestream \
+#     --tls-cert cert.pem --tls-key key.pem
 #
 # Only server.db (blobs and non-secret state) is replicated. NEVER add the local-only files:
 #   /var/lib/cipherloop/server-kfrags.db   re-encryption keys

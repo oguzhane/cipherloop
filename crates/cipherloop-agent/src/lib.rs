@@ -88,6 +88,10 @@ pub struct LocalState {
     pub root_pk: [u8; 32],
     #[serde(default)]
     pub groups: BTreeMap<String, SeenGroup>,
+    /// Accept any server TLS certificate (self-signed, expired, another host). Traffic is still
+    /// encrypted, but anyone on the network path can impersonate the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_skip_tls_verify: bool,
 }
 
 /// Non-2xx response from the server.
@@ -126,13 +130,15 @@ pub struct Agent {
     root_pk: [u8; 32],
     home: Option<PathBuf>,
     seen: Mutex<BTreeMap<String, SeenGroup>>,
+    insecure_skip_tls_verify: bool,
     http: reqwest::Client,
 }
 
 impl Agent {
-    /// In-memory agent (state is not persisted).
+    /// In-memory agent (state is not persisted) using the platform trust store.
     pub fn new(identity: Identity, server: &str, root_pk: [u8; 32]) -> Self {
-        Self::build(identity, server, root_pk, None, BTreeMap::new())
+        Self::build(identity, server, root_pk, None, BTreeMap::new(), false)
+            .expect("an HTTP client with the platform trust store")
     }
 
     fn build(
@@ -141,21 +147,26 @@ impl Agent {
         root_pk: [u8; 32],
         home: Option<PathBuf>,
         seen: BTreeMap<String, SeenGroup>,
-    ) -> Self {
-        Agent {
+        insecure_skip_tls_verify: bool,
+    ) -> Result<Self> {
+        Ok(Agent {
             identity,
             server: server.trim_end_matches('/').to_owned(),
             root_pk,
             home,
             seen: Mutex::new(seen),
-            http: reqwest::Client::new(),
-        }
+            http: http_client(insecure_skip_tls_verify)?,
+            insecure_skip_tls_verify,
+        })
     }
 
     /// Creates a new home directory with fresh keys.
     ///
     /// With `wrap`, the keys are encrypted in memory to the age recipients (for example a
     /// YubiKey) and only ciphertext reaches the disk. A passphrase in `keys` adds a second layer.
+    ///
+    /// `insecure_skip_tls_verify` accepts any server TLS certificate (see
+    /// [`LocalState::insecure_skip_tls_verify`]); it is kept in the agent's state.
     pub fn init(
         home: &Path,
         id: &str,
@@ -163,6 +174,7 @@ impl Agent {
         root_pk: [u8; 32],
         keys: &KeyOptions,
         wrap: Option<&AgeWrap>,
+        insecure_skip_tls_verify: bool,
     ) -> Result<Self> {
         ensure!(
             !home.join(KEYS_FILE).exists(),
@@ -186,7 +198,8 @@ impl Agent {
             root_pk,
             Some(home.to_owned()),
             BTreeMap::new(),
-        );
+            insecure_skip_tls_verify,
+        )?;
         agent.save_state()?;
         Ok(agent)
     }
@@ -195,13 +208,14 @@ impl Agent {
     pub fn load(home: &Path, keys: &KeyOptions) -> Result<Self> {
         let identity = load_identity(home, keys)?.identity;
         let st: LocalState = serde_json::from_slice(&fs::read(home.join(STATE_FILE))?)?;
-        Ok(Self::build(
+        Self::build(
             identity,
             &st.server,
             st.root_pk,
             Some(home.to_owned()),
             st.groups,
-        ))
+            st.insecure_skip_tls_verify,
+        )
     }
 
     pub fn identity(&self) -> &Identity {
@@ -220,6 +234,7 @@ impl Agent {
             server: self.server.clone(),
             root_pk: self.root_pk,
             groups: self.seen.lock().unwrap().clone(),
+            insecure_skip_tls_verify: self.insecure_skip_tls_verify,
         };
         write_private(&home.join(STATE_FILE), &serde_json::to_vec_pretty(&st)?)
     }
@@ -413,16 +428,34 @@ impl Agent {
 
 /// Uploads a root-signed update package (authenticated by the root signature itself).
 pub async fn upload_update(server: &str, pkg: &UpdatePackage) -> Result<u64> {
+    upload_update_with(server, false, pkg).await
+}
+
+/// [`upload_update`], optionally accepting any server TLS certificate.
+pub async fn upload_update_with(
+    server: &str,
+    insecure_skip_tls_verify: bool,
+    pkg: &UpdatePackage,
+) -> Result<u64> {
     #[derive(Deserialize)]
     struct Resp {
         version: u64,
     }
-    let resp = reqwest::Client::new()
+    let resp = http_client(insecure_skip_tls_verify)?
         .post(format!("{}/v1/admin/update", server.trim_end_matches('/')))
         .json(pkg)
         .send()
         .await?;
     Ok(check(resp).await?.json::<Resp>().await?.version)
+}
+
+/// HTTP client for the server: the platform trust store, or with `insecure_skip_tls_verify` any
+/// server certificate.
+pub fn http_client(insecure_skip_tls_verify: bool) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(insecure_skip_tls_verify)
+        .build()
+        .context("building the HTTP client")
 }
 
 async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {

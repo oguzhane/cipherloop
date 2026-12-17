@@ -121,7 +121,13 @@ Db       { conn: rusqlite::Connection }      // one connection to one SQLite fil
 - `put_blob` additionally checks the decoded payload against `max_payload`.
 
 **Transport**
-- The server speaks plain HTTP and logs a reminder to put a TLS-terminating proxy in front.
+- `serve --tls-cert FILE --tls-key FILE` (env `CIPHERLOOP_TLS_CERT` / `CIPHERLOOP_TLS_KEY`)
+  serves HTTPS with rustls via `axum-server` (`tls.rs`). The PEM certificate chain (X.509 v3)
+  and private key are loaded and checked at startup, including that the key matches.
+- On SIGHUP (unix) both files are read again and swapped in for new connections. If that fails
+  the error is logged and the previous certificate stays in use.
+- `--allow-plain-http` (env `CIPHERLOOP_ALLOW_PLAIN_HTTP`) serves plain HTTP behind a
+  TLS-terminating proxy. With neither option the server refuses to start.
 - Request signatures provide authenticity and replay protection, but not confidentiality of
   metadata.
 
@@ -250,7 +256,7 @@ measured on a running server.
 
 | Aspect | Rule |
 |---|---|
-| Transport | HTTP/1.1 (TLS terminated by a proxy in front of the server) |
+| Transport | HTTPS (built-in, `--tls-cert`/`--tls-key`) or plain HTTP behind a TLS-terminating proxy (`--allow-plain-http`) |
 | Bodies | UTF-8 JSON. Requests with a body send `content-type: application/json` |
 | Responses | JSON. Exceptions: `GET /v1/health` returns plain `ok`, and `204` responses have no body |
 | Byte fields | standard base64 **with padding** (RFC 4648 §4), never hex |
@@ -784,7 +790,9 @@ cipherloop-server import-kfrags <reissue.clk> --db <path> --root-pub <file> [--k
   source of trust.
 - **Logging** uses `tracing` with `RUST_LOG`-style filters (default `info`). It logs applied
   updates (version, kfrag count) and leaves. It never logs payloads or keys.
-- **Deployment:** run behind a TLS-terminating reverse proxy. Back up the SQLite file, and
+- **Deployment:** serve HTTPS with `--tls-cert`/`--tls-key` (send SIGHUP after renewing the
+  certificate), or run behind a TLS-terminating reverse proxy with `--allow-plain-http`. Back
+  up the SQLite file, and
   encrypt and expire those backups (see [§12](#12-security-properties)).
 
 ---
@@ -829,7 +837,7 @@ what.
 | One SQLite connection behind a mutex | simple, consistent, enough at small scale | many concurrent writers: use a connection pool or Postgres |
 | Payload stored inline in SQLite (64 MiB cap) | a single file to back up | large blobs: object storage plus streaming or chunked upload |
 | Base64 payload in a JSON body | simple wire format | bandwidth-sensitive deployments: binary or multipart bodies |
-| Plain HTTP | TLS is left to a standard proxy | built-in TLS if no proxy is available |
+| Built-in TLS from PEM files, reloaded on SIGHUP | works without a proxy; renewals need no restart | automatic certificates (ACME) |
 | Single proxy (threshold 1 of 1) | simplest Umbral setup | to remove trust in one server: M-of-N threshold proxies |
 | Synchronous DB calls inside async handlers | short queries; the CPU-heavy re-encryption runs outside the lock | heavy load: `spawn_blocking` or a dedicated DB thread |
 | Readers prove a sender **was** a member, not that it still was when sending | the root is offline and the server is untrusted for time; the server enforces send-time membership | if needed: short-lived membership certificates |

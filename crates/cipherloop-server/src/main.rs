@@ -3,10 +3,11 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
+use axum_server::Handle;
 use cipherloop_core::manifest::KfragReissue;
 use cipherloop_server::{
-    AppState, Config, Db, DbOptions, db_info, default_kfrag_path, default_nonce_path, export_blobs,
-    export_leaves, import_kfrags, router,
+    AppState, Config, Db, DbOptions, Tls, db_info, default_kfrag_path, default_nonce_path,
+    export_blobs, export_leaves, import_kfrags, router, serve_tls,
 };
 use clap::{Parser, Subcommand};
 
@@ -43,6 +44,16 @@ enum Cmd {
         /// Litestream replicates the database: leave WAL checkpointing to Litestream.
         #[arg(long, env = "CIPHERLOOP_LITESTREAM")]
         litestream: bool,
+        /// PEM certificate chain to serve HTTPS with (server certificate first).
+        /// Reloaded with the key on SIGHUP.
+        #[arg(long, env = "CIPHERLOOP_TLS_CERT", requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key for `--tls-cert`.
+        #[arg(long, env = "CIPHERLOOP_TLS_KEY", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// Serve plain HTTP without a certificate. Only behind a TLS-terminating proxy.
+        #[arg(long, env = "CIPHERLOOP_ALLOW_PLAIN_HTTP", conflicts_with_all = ["tls_cert", "tls_key"])]
+        allow_plain_http: bool,
     },
     /// Show the manifest version and counts (for example after a restore).
     Info {
@@ -114,7 +125,18 @@ async fn main() -> Result<()> {
             nonce_db,
             kfrag_db,
             litestream,
+            tls_cert,
+            tls_key,
+            allow_plain_http,
         } => {
+            let tls = match (&tls_cert, &tls_key) {
+                (Some(cert), Some(key)) => Some(Tls::load(cert, key).await?),
+                _ if allow_plain_http => None,
+                _ => bail!(
+                    "no TLS certificate: pass --tls-cert and --tls-key, or --allow-plain-http \
+                     when a TLS-terminating proxy is in front of this server"
+                ),
+            };
             let cfg = Config {
                 root_pk: read_root_pub(&root_pub)?,
                 max_payload: max_payload_mib * 1024 * 1024,
@@ -135,8 +157,20 @@ async fn main() -> Result<()> {
                 "storage opened"
             );
             let listener = tokio::net::TcpListener::bind(bind).await?;
-            tracing::info!("listening on http://{bind} (terminate TLS in front of this server)");
-            axum::serve(listener, router(state)).await?;
+            match tls {
+                Some(tls) => {
+                    #[cfg(unix)]
+                    tls.reload_on_sighup()?;
+                    tracing::info!("listening on https://{bind}");
+                    serve_tls(listener.into_std()?, router(state), &tls, Handle::new()).await?;
+                }
+                None => {
+                    tracing::info!(
+                        "listening on http://{bind} (plain HTTP: terminate TLS in front of this server)"
+                    );
+                    axum::serve(listener, router(state)).await?;
+                }
+            }
         }
         Cmd::Export {
             db,

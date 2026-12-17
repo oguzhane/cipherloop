@@ -5,6 +5,7 @@
 //! re-encrypts blob capsules with the requesting member's kfrag.
 
 pub mod db;
+pub mod tls;
 
 use std::{
     path::Path,
@@ -32,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use db::MembershipState;
 pub use db::{Db, DbInfo, DbOptions, default_kfrag_path, default_nonce_path, lock_path};
+pub use tls::{Tls, serve_tls};
 
 /// Server configuration.
 #[derive(Clone, Debug)]

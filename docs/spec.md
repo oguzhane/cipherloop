@@ -267,7 +267,10 @@ so the root can verify it offline.
 Machines have no endpoint for the full manifest or for other machines' leave requests. Leave
 requests are exported with the operator command `cipherloop-server leaves`.
 
-The server speaks plain HTTP. Put a TLS-terminating proxy in front of it in production.
+The server serves HTTPS with `--tls-cert`/`--tls-key` (reloaded on SIGHUP), or plain HTTP with
+`--allow-plain-http` behind a TLS-terminating proxy. Agents verify the server certificate
+against the platform trust store unless initialised with `--insecure-skip-tls-verify`, which
+keeps the encryption but accepts any certificate.
 
 ## 7. Security model
 

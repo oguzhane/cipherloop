@@ -605,7 +605,7 @@ mod tests {
     }
 
     fn init(home: &Path, keys: &KeyOptions, wrap: Option<&AgeWrap>) -> Agent {
-        Agent::init(home, "m1", "http://server", [7; 32], keys, wrap).unwrap()
+        Agent::init(home, "m1", "http://server", [7; 32], keys, wrap, false).unwrap()
     }
 
     fn fingerprint(a: &Agent) -> String {

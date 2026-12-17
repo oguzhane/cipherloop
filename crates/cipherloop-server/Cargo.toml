@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+axum-server.workspace = true
 cipherloop-core.workspace = true
 clap.workspace = true
 hex.workspace = true

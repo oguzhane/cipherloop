@@ -15,6 +15,7 @@ fi
 BIN_DIR="$(cd "$BIN_DIR" && pwd)"
 PORT="${PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}"
 URL="http://127.0.0.1:$PORT"
+HTTPS_URL="https://127.0.0.1:$PORT"
 
 WORK="$(mktemp -d)"
 SERVER_PID=""
@@ -49,11 +50,28 @@ expect_out() {
 }
 expect_eq() { [ "$1" = "$2" ] || fail "expected '$2', got '$1'"; }
 start_server() {
-  "$SERVER" serve --bind "127.0.0.1:$PORT" --db server.db --root-pub root.pub >>server.log 2>&1 &
+  "$SERVER" serve --bind "127.0.0.1:$PORT" --db server.db --root-pub root.pub --allow-plain-http \
+    >>server.log 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 1 50); do curl -fs "$URL/v1/health" >/dev/null 2>&1 && return; sleep 0.1; done
   fail "server did not start"
 }
+start_tls_server() {
+  "$SERVER" serve --bind "127.0.0.1:$PORT" --db server.db --root-pub root.pub \
+    --tls-cert tls.pem --tls-key tls.key >>server.log 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 1 50); do curl -kfs "$HTTPS_URL/v1/health" >/dev/null 2>&1 && return; sleep 0.1; done
+  fail "TLS server did not start"
+}
+# Self-signed certificate and key in tls.pem / tls.key.
+make_cert() {
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" \
+    -keyout tls.key -out tls.pem 2>/dev/null
+}
+served_fingerprint() {
+  openssl s_client -connect "127.0.0.1:$PORT" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+}
+file_fingerprint() { openssl x509 -in tls.pem -noout -fingerprint -sha256; }
 stop_server() {
   kill "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
@@ -151,5 +169,37 @@ cmp q4.txt recovered-restored/ops/reports/q4.txt.bin || fail "content differs af
 "$AGENT" upload v4.clu --server "$URL"
 "$AGENT" --home m3 get --group ops reports/q4.txt -o got3.txt
 cmp q4.txt got3.txt || fail "new member after restore cannot read"
+
+step "https: built-in TLS with a self-signed certificate"
+stop_server
+expect_fail_with "no TLS certificate" "$SERVER" serve --bind "127.0.0.1:$PORT" --db server.db --root-pub root.pub
+make_cert
+start_tls_server
+"$AGENT" --home t1 init --id t1 --server "$HTTPS_URL" --root-pub root.pub --out enroll-t1.req \
+  --insecure-skip-tls-verify >/dev/null
+"${ROOT[@]}" machine enroll enroll-t1.req --yes >/dev/null
+"${ROOT[@]}" group add ops t1
+"${ROOT[@]}" export --out v5.clu
+expect_fail_with "certificate" "$AGENT" upload v5.clu --server "$HTTPS_URL"
+"$AGENT" upload v5.clu --server "$HTTPS_URL" --insecure-skip-tls-verify
+"$AGENT" --home t1 get --group ops reports/q4.txt -o got4.txt
+cmp q4.txt got4.txt || fail "content differs over https"
+"$AGENT" --home t2 init --id t2 --server "$HTTPS_URL" --root-pub root.pub --out enroll-t2.req >/dev/null
+expect_fail_with "certificate" "$AGENT" --home t2 groups
+
+step "https: certificate reload on SIGHUP"
+expect_eq "$(served_fingerprint)" "$(file_fingerprint)"
+make_cert
+kill -HUP "$SERVER_PID"
+for _ in $(seq 1 50); do [ "$(served_fingerprint)" = "$(file_fingerprint)" ] && break; sleep 0.1; done
+expect_eq "$(served_fingerprint)" "$(file_fingerprint)"
+RENEWED="$(file_fingerprint)"
+echo garbage > tls.pem
+kill -HUP "$SERVER_PID"
+for _ in $(seq 1 50); do grep -q "reload failed" server.log && break; sleep 0.1; done
+grep -q "reload failed" server.log || fail "a broken certificate must be reported"
+expect_eq "$(served_fingerprint)" "$RENEWED"
+"$AGENT" --home t1 get --group ops reports/q4.txt -o got5.txt
+cmp q4.txt got5.txt || fail "content differs after the reload"
 
 printf '\nCLI smoke test passed\n'

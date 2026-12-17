@@ -82,9 +82,10 @@ cipherloop-root init --master-seed-file seed.txt   # creates root.clr (encrypted
 # (or just `cipherloop-root init`, which generates and prints a seed in one step)
 cipherloop-root export --out v1.clu                # genesis manifest
 
-# server host
-cipherloop-server serve --root-pub root.pub --db cipherloop.db --bind 127.0.0.1:8443
-cipherloop-agent upload v1.clu --server http://127.0.0.1:8443
+# server host (HTTPS; or --allow-plain-http behind a TLS-terminating proxy)
+cipherloop-server serve --root-pub root.pub --db cipherloop.db --bind 0.0.0.0:8443 \
+  --tls-cert cert.pem --tls-key key.pem
+cipherloop-agent upload v1.clu --server https://server.example:8443
 
 # each machine: generate keys, carry enroll-<id>.req to the root (USB)
 cipherloop-agent init --id m1 --server https://server.example --root-pub root.pub
@@ -115,7 +116,17 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
 
 ## Operating notes
 
-- **TLS:** the server speaks plain HTTP. Put a TLS-terminating proxy in front of it.
+- **TLS:** `cipherloop-server serve --tls-cert cert.pem --tls-key key.pem` serves HTTPS
+  (PEM files; the certificate must be X.509 v3). `kill -HUP` reloads both files, for example
+  after a renewal; if the new files are broken the server logs an error and keeps the current
+  certificate. Behind a TLS-terminating proxy, pass `--allow-plain-http` instead: the server
+  refuses to start with neither.
+- **Self-signed server certificate:** agents verify the server certificate against the
+  platform trust store. `cipherloop-agent init --insecure-skip-tls-verify` (stored in the
+  agent's state) and `upload --insecure-skip-tls-verify` accept any certificate instead.
+  Traffic stays encrypted, but anyone on the network path can impersonate the server. They
+  still can't read blobs or forge requests (both are end-to-end protected), but they can see
+  metadata and drop or delay traffic.
 - **Root secrets:** every root key (root signing key, kfrag signing key, one group key per
   group) is derived from the **master root seed**, made by `master-seed generate` or `init`
   (optionally mixing in your own dice rolls with `--extra-entropy dice`). Write it down and

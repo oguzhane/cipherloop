@@ -263,8 +263,12 @@ sequenceDiagram
 - **Admin upload:** `upload_update(server, pkg)` posts a root `UpdatePackage` **without** request
   signing. The package authenticates itself with the root signature. Any machine, or an admin
   workstation with no identity at all, can deliver it.
-- **TLS:** the client supports HTTPS (rustls) and should point at the TLS proxy in front of the
-  server.
+- **TLS:** the client speaks HTTPS (rustls) and verifies the server certificate against the
+  platform trust store. `init --insecure-skip-tls-verify` stores `insecure_skip_tls_verify` in
+  `state.json` (and `upload --insecure-skip-tls-verify` applies it once): any certificate is
+  accepted, for example a self-signed one. The connection stays encrypted, but anyone on the
+  network path can impersonate the server: blobs and requests stay protected end to end, while
+  metadata is exposed and traffic can be dropped or delayed.
 
 ---
 

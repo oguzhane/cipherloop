@@ -2,7 +2,8 @@
 # filesystem (a second disk, NAS or NFS mount) instead of S3. See docs/backup.md.
 #
 # Run the server with `--litestream` so it leaves WAL checkpointing of server.db to Litestream:
-#   cipherloop-server serve --db /var/lib/cipherloop/server.db --root-pub root.pub --litestream
+#   cipherloop-server serve --db /var/lib/cipherloop/server.db --root-pub root.pub --litestream \
+#     --tls-cert cert.pem --tls-key key.pem
 #
 # Restore:
 #   litestream restore -o /var/lib/cipherloop/server.db file:///var/backups/cipherloop/server.db

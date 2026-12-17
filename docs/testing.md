@@ -30,6 +30,7 @@ One test binary (`tests/e2e/main.rs`), so linking happens once. There's one modu
 | `recovery.rs` | offline recovery from an export or a database copy, tamper reporting, output path safety, rebuilding a lost root state from the master root seed |
 | `storage.rs` | kfrags and nonces kept out of `server.db` (no kfrag bytes ever in the backed-up file), replay protection via the nonce database, WAL checkpointing in default versus Litestream mode, kfrag reissue via `import-kfrags` (current members only; older, forged or unsigned reissue refused; refused while the server runs), re-uploading the current package after a failed kfrag step, `info` |
 | `keys.rs` | a machine whose `keys.json` is encrypted with age (a native key stands in for a YubiKey) reads and writes as usual, and can't load without its identity |
+| `tls.rs` | built-in HTTPS (`World::tls`): agents with `--insecure-skip-tls-verify` work with a self-signed certificate and others refuse it, the setting is stored by `init`, certificate reload (and a failed reload keeping the current certificate), bad certificate or key files |
 
 Key-file details (no seeds on disk after an age `init`, layer combinations, `keys protect`, the
 lockout guard, legacy formats) are unit tests in `crates/cipherloop-agent/src/keyfile.rs`. The
@@ -103,7 +104,10 @@ master root seed generation with dice (too few rolls, no overwrite, checking a c
 id (409), an invalid id, leave, server leave export, root apply-leaves, a stale package (409),
 the local kfrag database (lost, then reissued by the root), recovery from an export and from
 the database, and a lost root state (master root seed check, restore from the seed and a database
-copy, recovery and a new member afterwards). It fails on the first unexpected result and
+copy, recovery and a new member afterwards), and built-in HTTPS with an openssl self-signed
+certificate (refused without a certificate or `--allow-plain-http`, refused by verifying
+agents, `--insecure-skip-tls-verify` for `init` and `upload`, reload on SIGHUP including a
+broken file). It fails on the first unexpected result and
 prints the server log.
 
 `BIN_DIR=target/release scripts/e2e-cli.sh` tests prebuilt release binaries instead.

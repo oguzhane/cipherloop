@@ -592,7 +592,7 @@ sequenceDiagram
 - Deleting kfrags (server).
 - Persisting the highest group versions seen (agent).
 - Passphrase handling (CLIs).
-- Transport security (a TLS proxy).
+- Transport security (the server's built-in TLS or a TLS proxy, and the agent's HTTP client).
 
 ---
 
