@@ -20,6 +20,8 @@ cipherloop-server = { path = "crates/cipherloop-server" }
 cipherloop-agent = { path = "crates/cipherloop-agent" }
 
 aes-gcm = "0.11.1"
+age = { version = "0.13.0", features = ["plugin"] }
+age-core = "0.13.0"
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 axum = "0.8.9"
@@ -28,6 +30,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 ed25519-dalek = "3.0.0"
 getrandom = "0.4.4"
 hex = "0.4.3"
+libc = "0.2.191"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 rpassword = "7.5.5"
 rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }

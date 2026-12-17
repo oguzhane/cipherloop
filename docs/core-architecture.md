@@ -466,7 +466,8 @@ Binding the body hash means a request body can't be swapped in transit.
 ## 9. Sealed files (`sealed`)
 
 These protect the root's state file (`root.clr`) and, optionally, a machine's `keys.json` with a
-passphrase.
+passphrase. A machine can also encrypt `keys.json` to a YubiKey with age, with or without this
+layer inside; see [agent-architecture.md](agent-architecture.md#41-protecting-keys-with-a-yubikey-age).
 
 ```text
 SealedFile { format: "cipherloop-sealed-v1", kdf: KdfParams, salt: [u8; 16], nonce: [u8; 12], ciphertext }

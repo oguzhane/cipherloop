@@ -256,7 +256,7 @@ impl World {
             .unwrap();
             self.set_agent_server(id, &self.server.url);
         }
-        Agent::load(&home, None).unwrap()
+        Agent::load(&home, &Default::default()).unwrap()
     }
 
     pub fn home(&self, id: &str) -> PathBuf {

@@ -45,7 +45,7 @@ flowchart TB
   subgraph Machine["Machine"]
     CLI["cipherloop-agent CLI<br/>(main.rs)"]
     Lib["Agent library<br/>(lib.rs)"]
-    Keys[("keys.json<br/>Identity seeds<br/>0600, optional passphrase")]
+    Keys[("keys.json<br/>Identity seeds<br/>0600, optional YubiKey (age) and/or passphrase")]
     State[("state.json<br/>server URL, pinned root public key,<br/>highest gversion per group")]
     CLI --> Lib
     Lib --> Keys
@@ -74,12 +74,15 @@ flowchart TB
 
 | File | Contents |
 |---|---|
-| `src/lib.rs` | `Identity`, `LocalState`, `SeenGroup`, `HttpError`, `http_status`, `Opened`, `Agent`, `upload_update`, `write_private`, `parse_root_pub` |
+| `src/lib.rs` | `Identity`, `LocalState`, `SeenGroup`, `HttpError`, `http_status`, `Opened`, `Agent`, `protect_keys`, `disable_core_dumps`, `upload_update`, `write_private`, `parse_root_pub` |
+| `src/keyfile.rs` | `keys.json` layers: binary identity payload, passphrase seal, age wrapping (`KeyOptions`, `AgeWrap`), plugin prompts |
 | `src/main.rs` | the `cipherloop-agent` CLI (clap) built on the library |
 | `tests/e2e/` | end-to-end suite: in-process server, root library, several agents (see [`testing.md`](testing.md)) |
 
 **Dependencies:**
 - **Protocol and crypto:** `cipherloop-core`.
+- **Key protection:** `age` (with the `plugin` feature, which runs plugins such as
+  `age-plugin-yubikey`), `rpassword` (PIN prompts), `libc` (core dump settings, Unix only).
 - **HTTP and runtime:** `reqwest` (rustls, JSON), `tokio`.
 - **Utilities:** `serde`/`serde_json`, `zeroize`, `clap`, `anyhow`, `hex`.
 - **Tests only:** `cipherloop-root`, `cipherloop-server`, `axum`, `rusqlite`, `umbral-pre`, `tempfile`.
@@ -106,7 +109,10 @@ Identity {
   changes never require new machine keys.
 - **Never exported:** the agent only ever shares public keys, through the enrollment request.
 - **Zeroized:** `Identity` derives `Zeroize` and `ZeroizeOnDrop`, so seeds are wiped from memory
-  when it's dropped.
+  when it's dropped. Protected key files are built and parsed in zeroized buffers (see
+  [4.1](#41-protecting-keys-with-a-yubikey-age)), and the CLI disables core dumps at start
+  (`setrlimit(RLIMIT_CORE, 0)`, plus `PR_SET_DUMPABLE` 0 on Linux) so decrypted keys can't reach
+  the disk through a crash dump.
 
 **Enrollment request**
 - `Identity::enroll_request()` builds an `EnrollRequest`: id, Ed25519 public key and Umbral
@@ -123,15 +129,86 @@ The agent's home directory defaults to `~/.cipherloop`; override it with `--home
 
 | File | Contents | Protection |
 |---|---|---|
-| `keys.json` | the `Identity` (id + two seeds) as JSON, or a `SealedFile` containing it | mode `0600`; if `CIPHERLOOP_AGENT_PASSPHRASE` is set at `init`, sealed with Argon2id (64 MiB, t=3) + AES-256-GCM |
+| `keys.json` | the `Identity` (id + two seeds): plaintext JSON, a passphrase `SealedFile`, or a `cipherloop-age-v1` envelope (see [4.1](#41-protecting-keys-with-a-yubikey-age)) | mode `0600`; with `--age-identity`/`--age-recipient` at `init`, encrypted with age (for example to a YubiKey); with `CIPHERLOOP_AGENT_PASSPHRASE`, also sealed with Argon2id (64 MiB, t=3) + AES-256-GCM |
 | `state.json` | `LocalState { server, root_pk, groups: {group: {gversion, cert_hash}} }` | mode `0600`; no secrets, but its integrity matters (it holds the rollback anchors) |
 | `enroll-<id>.req` | the enrollment request (public keys + self-signature) | public; written to the current directory or `--out` |
 
 - **Atomic writes:** every write goes through `write_private`, which writes a `.tmp` file with
   mode `0600`, `fsync`s it, then renames it over the target. A crash never leaves a half-written
   key or state file.
-- **Load:** `Agent::load(home, pass)` tries to parse `keys.json` as a `SealedFile` first. If that
-  works, a passphrase is required; otherwise the file is read as a plaintext `Identity`.
+- **Load:** `Agent::load(home, keys)` unwraps whatever layers `keys.json` has: the age envelope
+  (needs the YubiKey or another listed identity), then the passphrase seal (needs
+  `CIPHERLOOP_AGENT_PASSPHRASE`), then the identity. A file without layers is read as a
+  plaintext `Identity`.
+
+### 4.1 Protecting keys with a YubiKey (age)
+
+The agent can encrypt `keys.json` with [age](https://age-encryption.org), so the keys can only be
+unlocked with a hardware key. For a YubiKey, that's [`age-plugin-yubikey`](https://github.com/str4d/age-plugin-yubikey):
+it keeps a P-256 key in a PIV slot, and the slot's PIN and touch policies decide what each
+unlock needs. Other age recipients work too (other plugins, or a native age key file), and
+several can be combined, for example a backup YubiKey or an offline backup key. age doesn't mix
+post-quantum recipients (`age1pq1…`, `age1tagpq1…`) with classic ones such as `age1yubikey1…`,
+so a backup key for a classic YubiKey must be classic too (`age1…`).
+
+This protects the keys **at rest**. The YubiKey can't hold the keys themselves: Umbral uses
+secp256k1, which no YubiKey application supports. So each command unwraps them into memory,
+uses them and zeroizes them.
+
+**Layers**
+
+```text
+keys.json:  { "format": "cipherloop-age-v1",
+              "identities": ["AGE-PLUGIN-YUBIKEY-1…"],   // non-secret YubiKey stubs
+              "ciphertext": "<age file, base64>" }
+age plaintext (memory only):
+              0x01 || identity payload                     // YubiKey only
+              0x02 || SealedFile(identity payload)         // YubiKey + passphrase
+identity payload:
+              "CLK1" || id_len:u8 || id || ed_seed[32] || umbral_seed[32]
+```
+
+- **YubiKey stubs only:** a YubiKey stub names a key held in hardware (serial, slot and a tag),
+  so it's stored in `keys.json` and normal commands need no flags. Nothing else is stored:
+  native age keys (`AGE-SECRET-KEY-…`) are secret, and other plugins may put the secret key
+  itself in their identities. Those are given with `CIPHERLOOP_AGENT_AGE_IDENTITY` when needed.
+- **Every identity gets a chance:** identities from `CIPHERLOOP_AGENT_AGE_IDENTITY` are tried
+  first, then the stored stubs, each on its own. An unplugged YubiKey therefore doesn't stop a
+  backup from unlocking.
+- **Binary payload:** a fixed layout written into and read from pre-sized `Zeroizing` buffers.
+  JSON and base64 would leave un-zeroized copies of the seeds in freed memory.
+
+**`init` never writes plaintext keys**
+
+```text
+Identity::generate (OS RNG)
+  → identity payload in a zeroized buffer
+  → [passphrase seal]
+  → age encryption in memory (age zeroizes its plaintext buffers;
+                              a plugin only ever sees the age file key, over a pipe)
+  → lockout guard: decrypt once in memory (YubiKey PIN/touch), compare in constant time
+  → create the home directory and write keys.json: the only disk write
+```
+
+- **Lockout guard:** if none of the identities at hand can open the new file (for example only
+  `--age-recipient` was given), nothing is written. A failed `init` leaves no home directory.
+- **Migrating:** `keys protect` re-encrypts an existing `keys.json` the same way and keeps the
+  passphrase layer and the machine identity. A file that was plaintext before may survive in old
+  disk blocks; for keys that never touched the disk, run `init` on a fresh home and re-enroll.
+- **Losing the YubiKey:** without a backup recipient the keys are gone. Machine keys are
+  replaceable: the root revokes the machine and enrolls a new one.
+
+**Unlocking (PIN and touch)**
+
+| Situation | What happens |
+|---|---|
+| Terminal available | the plugin's PIN request is prompted on `/dev/tty` (never stdin, which may carry `put` data); messages such as "touch your YubiKey" go to stderr |
+| `CIPHERLOOP_AGENT_PIN` set | answers the PIN request (at most 4 times per run, so a malformed PIN can't loop) |
+| No terminal and no PIN | the unlock fails, unless the YubiKey key was created with `--pin-policy never` |
+
+For unattended machines, create the key with `--touch-policy never` and either
+`--pin-policy never` or a PIN in `CIPHERLOOP_AGENT_PIN`. `--pin-policy once` asks once per
+YubiKey session.
 
 ---
 
@@ -150,8 +227,8 @@ Agent {
 
 | Constructor | Use |
 |---|---|
-| `Agent::init(home, id, server, root_pk, pass)` | first run: refuses if `keys.json` already exists; generates the identity, writes `keys.json` and `state.json` |
-| `Agent::load(home, pass)` | every later run: reads keys and state |
+| `Agent::init(home, id, server, root_pk, keys, wrap)` | first run: refuses if `keys.json` already exists; generates the identity, writes `keys.json` (encrypted to `wrap`'s age recipients and/or the passphrase in `keys`) and `state.json` |
+| `Agent::load(home, keys)` | every later run: reads keys (unlocking them with `keys`) and state |
 | `Agent::new(identity, server, root_pk)` | in-memory agent for tests or embedding; state isn't persisted |
 
 **Public methods:**
@@ -330,7 +407,8 @@ cipherloop-agent [--home DIR] <command>        (env CIPHERLOOP_HOME, default ~/.
 
 | Command | Needs keys | What it does |
 |---|---|---|
-| `init --id ID --server URL --root-pub FILE [--out FILE]` | creates them | generate the identity, pin the root public key, write `keys.json`, `state.json` and `enroll-<id>.req`, print the fingerprint |
+| `init --id ID --server URL --root-pub FILE [--out FILE] [--age-identity FILE]… [--age-recipient R]…` | creates them | generate the identity, pin the root public key, write `keys.json` (encrypted in memory to the age recipients when given), `state.json` and `enroll-<id>.req`, print the fingerprint |
+| `keys protect [--age-identity FILE]… [--age-recipient R]…` | yes | encrypt the existing `keys.json` to these age recipients, replacing any previous age layer; keeps the passphrase layer and the identity |
 | `enroll-request --out FILE` | yes | re-export the enrollment request |
 | `fingerprint` | yes | print the id and key fingerprint |
 | `put --group G --id ID FILE` | yes | encrypt a file (`-` for stdin) and upload under the given id (unique within the group); prints the id |
@@ -344,6 +422,12 @@ cipherloop-agent [--home DIR] <command>        (env CIPHERLOOP_HOME, default ~/.
 |---|---|
 | `CIPHERLOOP_HOME` | home directory |
 | `CIPHERLOOP_AGENT_PASSPHRASE` | at `init`: encrypt `keys.json`; later: decrypt it |
+| `CIPHERLOOP_AGENT_PIN` | PIN for age plugins such as `age-plugin-yubikey` (unattended runs) |
+| `CIPHERLOOP_AGENT_AGE_IDENTITY` | extra age identity files that can unlock `keys.json` (path list, `:`-separated on Unix), for example a backup key |
+
+`--age-identity FILE` takes an age identity file: the keys are encrypted to its recipient, and
+YubiKey stubs in it are stored in `keys.json`. `--age-recipient` adds a recipient without its
+identity, for example a backup YubiKey kept elsewhere. Both can be repeated.
 
 **Typical first run**
 
@@ -354,6 +438,24 @@ cipherloop-agent groups
 cipherloop-agent put --group ops --id reports/2026/q4.pdf report.pdf
 cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf
 ```
+
+**With a YubiKey**
+
+```sh
+age-plugin-yubikey --generate --pin-policy once --touch-policy always > yubikey.txt
+cipherloop-agent init --id m1 --server https://server.example --root-pub root.pub \
+  --age-identity yubikey.txt \
+  --age-recipient age1yubikey1…        # optional backup YubiKey (its recipient, from --list)
+cipherloop-agent groups               # asks for the PIN and a touch, then runs as usual
+
+# an existing machine
+cipherloop-agent keys protect --age-identity yubikey.txt
+```
+
+The plugin reads a YubiKey's public key to encrypt to an `--age-identity` stub, so that YubiKey
+must be inserted at `init`. A backup given as `--age-recipient` needn't be; to unlock with it
+later, set `CIPHERLOOP_AGENT_AGE_IDENTITY` to its identity file (or run `keys protect` with both
+identity files so both stubs are stored).
 
 ---
 
@@ -370,7 +472,7 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf
 | Curious member | Learns only its own groups, plus the ids and signing keys of senders in those groups |
 | Server returns a forged or misdirected cfrag | cfrag verification fails |
 | Network attacker replays a request | Rejected by the server (nonce + timestamp) |
-| Disk theft of the machine | Exposes the identity, unless `keys.json` is passphrase-sealed. The root should then revoke the machine |
+| Disk theft of the machine | Exposes the identity, unless `keys.json` is protected: with age to a YubiKey, the thief also needs the YubiKey (and its PIN); with a passphrase, the passphrase. The root should then revoke the machine |
 | Removed member keeps its keys | Useless: the server no longer has its kfrag, and its key can't open capsules under `gpk` |
 
 **The agent can't protect against:**
@@ -386,7 +488,7 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf
 |---|---|---|
 | Whole payload held in memory | simple; matches the server's inline storage | large files: chunked or streaming encryption |
 | A `/v1/me` round trip before every `put`/`get` | always uses the latest verified group view | high request rates: cache with a freshness window |
-| Keys stored as plain files (optionally sealed) | portable, no platform dependencies | stronger protection: TPM, Secure Enclave or OS keychain |
+| Keys stored as files, optionally encrypted to a YubiKey (age) and/or a passphrase | portable; the YubiKey guards the keys at rest, and plugins cover other hardware | keys that never leave hardware: Ed25519 on the YubiKey (PIV, firmware 5.7+) is possible, but the Umbral key (secp256k1) has no YubiKey support |
 | `get` proves the sender **was** a group member, not that it still was when sending | the root is offline and the server is untrusted for time; the server enforces send-time membership | if needed: short-lived membership certificates |
 | `state.json` is an unsigned local file | it holds only public data | if local tampering is in scope: protect it with the OS or hardware |
 | Clocks must be within ±300 s of the server | required by request authentication | run NTP on machines |
@@ -410,3 +512,25 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf
 | Revocation | a revoked machine's requests return 401 |
 | Rollback | an agent that saw a newer group version rejects a server holding only older ones, using its persisted `state.json` |
 | Request authentication | stale timestamp, replayed nonce, missing headers, unknown machine |
+| Protected keys | a machine whose `keys.json` is encrypted with age reads and writes as usual, and can't load without its identity |
+
+Unit tests in `src/keyfile.rs` cover the key file itself: no seed on disk after an age `init`
+(raw, base64 or hex, with a positive control), both layers required, any recipient unlocks,
+`keys protect` from plaintext and passphrase files, the lockout guard, only YubiKey stubs
+stored, an identity that errors (an unplugged YubiKey) not hiding a backup, the bounded PIN
+answer, legacy files, and malformed payloads.
+
+**Manual check with a real YubiKey** (not possible in CI):
+
+1. `age-plugin-yubikey --generate --pin-policy once --touch-policy always > yk.txt`, then
+   `init … --age-identity yk.txt`: one PIN prompt and one touch (the lockout guard);
+   `keys.json` lists one `AGE-PLUGIN-YUBIKEY-…` stub.
+2. `groups`: a PIN prompt (or none while the PIN is cached) and a touch.
+3. Unplug the YubiKey: commands fail with "could not unlock the keys".
+4. No terminal (`… </dev/null` from cron): fails without `CIPHERLOOP_AGENT_PIN`, works with it.
+   With a wrong PIN the command fails; each attempt uses one of the YubiKey's PIN retries.
+5. A `--touch-policy never --pin-policy never` key works fully unattended.
+6. Two YubiKeys (`--age-identity` twice with both inserted, or one plus `--age-recipient`):
+   either unlocks alone. With one unplugged and a backup in `CIPHERLOOP_AGENT_AGE_IDENTITY`,
+   the backup unlocks.
+7. Without `age-plugin-yubikey` on `PATH`: a clear "install the plugin" error.

@@ -14,17 +14,23 @@ name = "cipherloop-agent"
 path = "src/main.rs"
 
 [dependencies]
+age.workspace = true
 anyhow.workspace = true
 cipherloop-core.workspace = true
 clap.workspace = true
 hex.workspace = true
 reqwest.workspace = true
+rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
+age-core.workspace = true
 cipherloop-root.workspace = true
 cipherloop-server.workspace = true
 rusqlite.workspace = true

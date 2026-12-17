@@ -22,7 +22,7 @@ secret key.
 | Party | Secret material | Public material |
 |---|---|---|
 | Root (air-gapped) | One 256-bit **master root seed** (inside the encrypted state file, plus offline backups). Every root key is derived from it | the manifest |
-| Machine | Ed25519 identity key; Umbral receiving key (stored as seeds in `keys.json`, mode 0600, optionally passphrase-encrypted) | pinned root public key (Ed25519); its own verified group and membership certificates; highest `gversion` seen per group |
+| Machine | Ed25519 identity key; Umbral receiving key (stored as seeds in `keys.json`, mode 0600, optionally encrypted to a YubiKey with age and/or a passphrase) | pinned root public key (Ed25519); its own verified group and membership certificates; highest `gversion` seen per group |
 | Server | **none** | `server.db`: manifests, certificates, blobs (backed up); local-only: kfrags, nonces |
 
 **Root keys.** "Root" names the offline authority. It holds four kinds of secret:

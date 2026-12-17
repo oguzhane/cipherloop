@@ -9,6 +9,7 @@ mod auth;
 mod blob_ids;
 mod disclosure;
 mod integrity;
+mod keys;
 mod recovery;
 mod revocation;
 mod sharing;

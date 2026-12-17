@@ -29,6 +29,12 @@ One test binary (`tests/e2e/main.rs`), so linking happens once. There's one modu
 | `auth.rs` | request signatures: skew window, nonce replay, path and body binding, unknown machines |
 | `recovery.rs` | offline recovery from an export or a database copy, tamper reporting, output path safety, rebuilding a lost root state from the master root seed |
 | `storage.rs` | kfrags and nonces kept out of `server.db` (no kfrag bytes ever in the backed-up file), replay protection via the nonce database, WAL checkpointing in default versus Litestream mode, kfrag reissue via `import-kfrags` (current members only; older, forged or unsigned reissue refused; refused while the server runs), re-uploading the current package after a failed kfrag step, `info` |
+| `keys.rs` | a machine whose `keys.json` is encrypted with age (a native key stands in for a YubiKey) reads and writes as usual, and can't load without its identity |
+
+Key-file details (no seeds on disk after an age `init`, layer combinations, `keys protect`, the
+lockout guard, legacy formats) are unit tests in `crates/cipherloop-agent/src/keyfile.rs`. The
+YubiKey plugin path itself needs hardware; see the manual checklist in
+[`agent-architecture.md`](agent-architecture.md#12-tests).
 
 ### The `World` fixture
 
@@ -75,7 +81,7 @@ async fn removed_member_loses_access() {
 
 ### Reliability and speed
 
-- The whole suite (51 tests) runs in about a second on a laptop and is stable across repeated
+- The whole suite (52 tests) runs in about a second on a laptop and is stable across repeated
   runs (`for i in $(seq 10); do cargo e2e -q; done`).
 - The suite was checked against deliberate regressions: keeping removed members' kfrags,
   ignoring the history rule, and skipping sender-certificate checks each made the targeted

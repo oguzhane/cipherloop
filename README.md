@@ -85,6 +85,7 @@ cipherloop-agent upload v1.clu --server http://127.0.0.1:8443
 
 # each machine: generate keys, carry enroll-<id>.req to the root (USB)
 cipherloop-agent init --id m1 --server https://server.example --root-pub root.pub
+#   optional: --age-identity yubikey.txt  (keys encrypted to a YubiKey; see Operating notes)
 
 # root: enroll (compare fingerprints), create a group, publish
 cipherloop-root machine enroll enroll-m1.req
@@ -120,7 +121,13 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
   `root.clr` is an encrypted working copy that `cipherloop-root restore` can rebuild. Anyone with
   the seed can read every blob, and losing both the seed and `root.clr` makes recovery
   impossible.
-- **Machine keys:** set `CIPHERLOOP_AGENT_PASSPHRASE` at `init` to encrypt them at rest.
+- **Machine keys:** encrypt them at rest with a YubiKey: create an age identity with
+  `age-plugin-yubikey --generate` and pass it to `init --age-identity FILE` (or run
+  `cipherloop-agent keys protect --age-identity FILE` on an existing machine). The keys are
+  encrypted in memory and only ciphertext is written. Add a backup YubiKey with
+  `--age-recipient`, and/or set `CIPHERLOOP_AGENT_PASSPHRASE` at `init` for a second layer.
+  Unattended machines can give the PIN in `CIPHERLOOP_AGENT_PIN`. See
+  [protecting keys with a YubiKey](docs/agent-architecture.md#41-protecting-keys-with-a-yubikey-age).
 - **Server backups:** back up only `server.db` (blobs and non-secret state) with Litestream, and
   run the server with `--litestream`. Kfrags (`server-kfrags.db`) and nonces
   (`server-nonces.db`) are local-only and never backed up, so a backup can't decrypt anything.

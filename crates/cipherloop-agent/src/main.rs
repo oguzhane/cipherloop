@@ -6,9 +6,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use cipherloop_agent::{Agent, parse_root_pub, upload_update, write_private};
+use cipherloop_agent::{
+    AgeWrap, Agent, KeyOptions, disable_core_dumps, parse_root_pub, protect_keys,
+    terminal_available, upload_update, write_private,
+};
 use cipherloop_core::manifest::UpdatePackage;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -35,6 +38,13 @@ enum Cmd {
         /// Where to write the enrollment request.
         #[arg(long)]
         out: Option<PathBuf>,
+        #[command(flatten)]
+        age: AgeArgs,
+    },
+    /// Manage how this machine's keys are protected at rest.
+    Keys {
+        #[command(subcommand)]
+        cmd: KeysCmd,
     },
     /// Re-export the enrollment request.
     EnrollRequest {
@@ -82,10 +92,51 @@ enum Cmd {
     },
 }
 
-fn passphrase() -> Option<Zeroizing<String>> {
-    std::env::var("CIPHERLOOP_AGENT_PASSPHRASE")
-        .ok()
-        .map(Zeroizing::new)
+#[derive(Subcommand)]
+enum KeysCmd {
+    /// Encrypt keys.json to age recipients such as YubiKeys, replacing any previous age layer.
+    /// The passphrase layer and the machine identity stay the same.
+    Protect {
+        #[command(flatten)]
+        age: AgeArgs,
+    },
+}
+
+/// age protection for keys.json (for example a YubiKey via age-plugin-yubikey).
+#[derive(Args)]
+struct AgeArgs {
+    /// age identity file whose recipient protects the keys, such as the output of
+    /// `age-plugin-yubikey --identity` (repeatable). YubiKey stubs are stored in keys.json;
+    /// other identities are used only for this run.
+    #[arg(long = "age-identity", value_name = "FILE")]
+    identity_files: Vec<PathBuf>,
+    /// Additional age recipient, such as a backup YubiKey (repeatable).
+    #[arg(long = "age-recipient", value_name = "RECIPIENT")]
+    recipients: Vec<String>,
+}
+
+impl AgeArgs {
+    fn wrap(&self) -> AgeWrap {
+        AgeWrap {
+            identity_files: self.identity_files.clone(),
+            recipients: self.recipients.clone(),
+        }
+    }
+}
+
+fn key_options() -> KeyOptions {
+    let secret = |name| std::env::var(name).ok().map(Zeroizing::new);
+    KeyOptions {
+        passphrase: std::env::var("CIPHERLOOP_AGENT_PASSPHRASE")
+            .ok()
+            .map(|p| Zeroizing::new(p.into_bytes())),
+        age_identity_files: std::env::var_os("CIPHERLOOP_AGENT_AGE_IDENTITY")
+            .map(|v| std::env::split_paths(&v).collect())
+            .unwrap_or_default(),
+        pin: secret("CIPHERLOOP_AGENT_PIN"),
+        interactive: terminal_available(),
+        ..Default::default()
+    }
 }
 
 fn home(cli: &Cli) -> Result<PathBuf> {
@@ -99,9 +150,11 @@ fn home(cli: &Cli) -> Result<PathBuf> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Err(e) = disable_core_dumps() {
+        eprintln!("warning: could not disable core dumps: {e}");
+    }
     let cli = Cli::parse();
-    let pass = passphrase();
-    let pass = pass.as_ref().map(|p| p.as_bytes());
+    let keys = key_options();
     if let Cmd::Upload { package, server } = &cli.cmd {
         let pkg: UpdatePackage = serde_json::from_slice(&std::fs::read(package)?)?;
         let v = upload_update(server, &pkg).await?;
@@ -114,23 +167,51 @@ async fn main() -> Result<()> {
         server,
         root_pub,
         out,
+        age,
     } = &cli.cmd
     {
         let root_pk = parse_root_pub(&std::fs::read_to_string(root_pub)?)?;
-        let agent = Agent::init(&home, id, server, root_pk, pass)?;
+        let wrap = age.wrap();
+        let agent = Agent::init(&home, id, server, root_pk, &keys, Some(&wrap))?;
         let req = agent.identity().enroll_request();
         let out = out
             .clone()
             .unwrap_or_else(|| PathBuf::from(format!("enroll-{id}.req")));
         std::fs::write(&out, serde_json::to_vec_pretty(&req)?)?;
         println!("keys written to {}", home.display());
+        if !wrap.is_empty() {
+            println!("keys are encrypted with age; only ciphertext was written");
+        }
         println!("enrollment request: {}", out.display());
         println!("fingerprint: {}", req.fingerprint());
         return Ok(());
     }
-    let agent = Agent::load(&home, pass)?;
+    if let Cmd::Keys {
+        cmd: KeysCmd::Protect { age },
+    } = &cli.cmd
+    {
+        let p = protect_keys(&home, &keys, &age.wrap())?;
+        println!(
+            "keys in {} are now encrypted with age{}",
+            home.display(),
+            if p.passphrase_kept {
+                " (passphrase layer kept)"
+            } else {
+                ""
+            }
+        );
+        if p.was_plaintext {
+            eprintln!(
+                "warning: the previous keys.json was plaintext and its old disk blocks may \
+                 survive; for keys that never touched the disk, run `init` on a fresh home and \
+                 re-enroll"
+            );
+        }
+        return Ok(());
+    }
+    let agent = Agent::load(&home, &keys)?;
     match &cli.cmd {
-        Cmd::Init { .. } | Cmd::Upload { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Keys { .. } | Cmd::Upload { .. } => unreachable!(),
         Cmd::EnrollRequest { out } => {
             std::fs::write(
                 out,

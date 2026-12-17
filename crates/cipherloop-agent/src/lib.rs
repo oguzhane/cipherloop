@@ -21,13 +21,15 @@ use cipherloop_core::{
     enroll::EnrollRequest,
     leave::LeaveRequest,
     manifest::UpdatePackage,
-    now_unix, request,
-    sealed::{self, KdfParams, SealedFile},
-    valid_name,
+    now_unix, request, valid_name,
 };
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+mod keyfile;
+
+pub use keyfile::{AGE_FORMAT, AgeWrap, KeyOptions, terminal_available};
 
 const MACHINE_LABEL: &str = "cipherloop/v1/machine";
 const KEYS_FILE: &str = "keys.json";
@@ -151,30 +153,32 @@ impl Agent {
     }
 
     /// Creates a new home directory with fresh keys.
+    ///
+    /// With `wrap`, the keys are encrypted in memory to the age recipients (for example a
+    /// YubiKey) and only ciphertext reaches the disk. A passphrase in `keys` adds a second layer.
     pub fn init(
         home: &Path,
         id: &str,
         server: &str,
         root_pk: [u8; 32],
-        pass: Option<&[u8]>,
+        keys: &KeyOptions,
+        wrap: Option<&AgeWrap>,
     ) -> Result<Self> {
         ensure!(
             !home.join(KEYS_FILE).exists(),
             "{} already holds keys",
             home.display()
         );
+        // Encrypt first, so a failure (for example an unplugged YubiKey) leaves nothing behind.
+        let identity = Identity::generate(id)?;
+        let pass = keys.passphrase.as_deref().map(|p| (p.as_slice(), keys.kdf));
+        let keys_file = keyfile::encode(&identity, pass, wrap, keys)?;
         fs::create_dir_all(home)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
         }
-        let identity = Identity::generate(id)?;
-        let keys = Zeroizing::new(serde_json::to_vec(&identity)?);
-        let keys_file = match pass {
-            Some(p) => serde_json::to_vec_pretty(&sealed::seal(p, &keys, KdfParams::STRONG)?)?,
-            None => keys.to_vec(),
-        };
         write_private(&home.join(KEYS_FILE), &keys_file)?;
         let agent = Self::build(
             identity,
@@ -187,19 +191,9 @@ impl Agent {
         Ok(agent)
     }
 
-    /// Loads an agent from its home directory.
-    pub fn load(home: &Path, pass: Option<&[u8]>) -> Result<Self> {
-        let raw = fs::read(home.join(KEYS_FILE))
-            .with_context(|| format!("no keys in {} (run `init` first)", home.display()))?;
-        let identity: Identity = match serde_json::from_slice::<SealedFile>(&raw) {
-            Ok(sealed) => {
-                let p = pass.ok_or_else(|| {
-                    anyhow!("keys are encrypted: set CIPHERLOOP_AGENT_PASSPHRASE")
-                })?;
-                serde_json::from_slice(&sealed::open(p, &sealed)?)?
-            }
-            Err(_) => serde_json::from_slice(&raw)?,
-        };
+    /// Loads an agent from its home directory, unlocking `keys.json` with `keys`.
+    pub fn load(home: &Path, keys: &KeyOptions) -> Result<Self> {
+        let identity = load_identity(home, keys)?.identity;
         let st: LocalState = serde_json::from_slice(&fs::read(home.join(STATE_FILE))?)?;
         Ok(Self::build(
             identity,
@@ -448,6 +442,72 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
     bail!(HttpError { status, message })
 }
 
+fn load_identity(home: &Path, keys: &KeyOptions) -> Result<keyfile::Decoded> {
+    let raw = Zeroizing::new(
+        fs::read(home.join(KEYS_FILE))
+            .with_context(|| format!("no keys in {} (run `init` first)", home.display()))?,
+    );
+    keyfile::decode(&raw, keys)
+}
+
+/// Result of [`protect_keys`].
+pub struct Protected {
+    /// The passphrase layer was kept (re-sealed with the same passphrase and cost).
+    pub passphrase_kept: bool,
+    /// The previous file held the keys in plaintext. Its old disk blocks may survive.
+    pub was_plaintext: bool,
+}
+
+/// Encrypts an existing `keys.json` to age recipients (for example YubiKeys), replacing any
+/// previous age layer and keeping the passphrase layer. The machine identity is unchanged.
+pub fn protect_keys(home: &Path, keys: &KeyOptions, wrap: &AgeWrap) -> Result<Protected> {
+    ensure!(
+        !wrap.is_empty(),
+        "give at least one --age-identity or --age-recipient"
+    );
+    let decoded = load_identity(home, keys)?;
+    let pass = match decoded.passphrase_kdf {
+        Some(kdf) => Some((
+            keys.passphrase
+                .as_deref()
+                .map(Vec::as_slice)
+                .ok_or_else(|| anyhow!("keys are encrypted: set CIPHERLOOP_AGENT_PASSPHRASE"))?,
+            kdf,
+        )),
+        None => None,
+    };
+    let file = keyfile::encode(&decoded.identity, pass, Some(wrap), keys)?;
+    write_private(&home.join(KEYS_FILE), &file)?;
+    Ok(Protected {
+        passphrase_kept: pass.is_some(),
+        was_plaintext: !decoded.age && decoded.passphrase_kdf.is_none(),
+    })
+}
+
+/// Keeps decrypted keys out of crash dumps: no core files and, on Linux, no ptrace or
+/// `/proc/<pid>/mem` access by other processes of the same user.
+pub fn disable_core_dumps() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: plain system calls with a valid, fully initialised argument.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: as above; PR_SET_DUMPABLE takes one integer argument.
+            if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     // A unique temp name per write, so concurrent writers never share (and clobber) a temp file.
@@ -469,4 +529,25 @@ pub fn parse_root_pub(s: &str) -> Result<[u8; 32]> {
     let b = hex::decode(s.trim()).context("root public key must be hex")?;
     b.try_into()
         .map_err(|_| anyhow!("root public key must be 32 bytes"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn core_dumps_are_disabled() {
+        super::disable_core_dumps().unwrap();
+        let mut lim = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: valid pointer to an initialised rlimit.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) }, 0);
+        assert_eq!((lim.rlim_cur, lim.rlim_max), (0, 0));
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: PR_GET_DUMPABLE takes no further arguments.
+            assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
+        }
+    }
 }
