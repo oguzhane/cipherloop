@@ -12,7 +12,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -33,12 +33,13 @@ jobs:
     env:
       LITESTREAM_VERSION: 0.5.21
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Litestream (pinned)
         run: |
-          curl -fsSL -o litestream.tar.gz \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 --max-time 120 \
+            -o litestream.tar.gz \
             "https://github.com/benbjohnson/litestream/releases/download/v${LITESTREAM_VERSION}/litestream-${LITESTREAM_VERSION}-linux-x86_64.tar.gz"
           mkdir -p "$HOME/.local/bin"
           tar -xzf litestream.tar.gz -C "$HOME/.local/bin" litestream
