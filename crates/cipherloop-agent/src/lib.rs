@@ -450,10 +450,11 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
 
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
+    // A unique temp name per write, so concurrent writers never share (and clobber) a temp file.
+    let tmp = path.with_extension(format!("tmp-{}", hex::encode(crypto::random_bytes::<8>())));
     {
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut f = opts.open(&tmp)?;
