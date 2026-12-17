@@ -3,6 +3,7 @@
 //! See `docs/spec.md` for the protocol description.
 
 pub mod blob;
+pub mod cert;
 pub mod crypto;
 pub mod encoding;
 pub mod enroll;

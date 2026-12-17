@@ -93,7 +93,7 @@ impl World {
         let st = cipherloop_agent::LocalState {
             server: self.server.url.clone(),
             root_pk: self.root.root_public_key(),
-            last_manifest: None,
+            groups: Default::default(),
         };
         cipherloop_agent::write_private(
             &home.join("state.json"),
@@ -178,12 +178,61 @@ async fn full_lifecycle() {
         StatusCode::NOT_FOUND
     );
 
-    // A non-member forging a put directly against the API is rejected by the server.
-    let gpk = gpk_of(&w, "billing");
-    let forged = Blob::seal("m1", &w.ids["m1"].ed_sk(), "billing", &gpk, b"x").unwrap();
+    // A non-member forging a put directly against the API is rejected by the server: m1 reuses
+    // its (valid) ops certificate for a billing blob and re-signs it.
+    let m1_ops_cert = pkg
+        .membership_certs
+        .iter()
+        .find(|c| c.group == "ops" && c.machine_id == "m1")
+        .unwrap()
+        .clone();
+    let mut forged = Blob::seal(
+        &m1_ops_cert,
+        &w.ids["m1"].ed_sk(),
+        &gpk_of(&w, "billing"),
+        b"x",
+    )
+    .unwrap();
+    forged.group = "billing".into();
+    forged.sender_sig = crypto::ed25519_sign(&w.ids["m1"].ed_sk(), &forged.signing_bytes());
     assert_eq!(
         status(raw_post(&w, "m1", "/v1/blobs", &forged).await),
         StatusCode::FORBIDDEN
+    );
+
+    // --- minimal disclosure: a machine only learns about its own groups ---
+    let m1_groups: Vec<_> = m1
+        .groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| g.group_cert.group)
+        .collect();
+    assert_eq!(m1_groups, ["ops"]);
+    let m2_groups: Vec<_> = m2
+        .groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| g.group_cert.group)
+        .collect();
+    assert_eq!(m2_groups, ["billing", "ops"]);
+    let me_body = raw_get(&w, "m1", "/v1/me")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for other in ["billing", "\"m2\"", "\"m3\"", "\"m5\""] {
+        assert!(!me_body.contains(other), "/v1/me leaks {other}: {me_body}");
+    }
+    assert_eq!(
+        status(raw_get(&w, "m1", "/v1/manifest").await),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status(raw_get(&w, "m1", "/v1/leaves").await),
+        StatusCode::NOT_FOUND
     );
 
     let raw_before = db_bytes(&w);
@@ -203,6 +252,10 @@ async fn full_lifecycle() {
         "even its own old blob"
     );
     assert!(m3.put("billing", b"x").await.is_err());
+    assert!(
+        m3.groups().await.unwrap().is_empty(),
+        "removed member no longer sees billing"
+    );
     assert_eq!(*m2.get(&b2).await.unwrap().data, b"invoice 2 from m3");
     assert_eq!(*m4.get(&b1).await.unwrap().data, b"invoice 1");
 
@@ -262,7 +315,7 @@ async fn full_lifecycle() {
         StatusCode::NOT_FOUND,
         "left stays left"
     );
-    let leaves = m1.leaves().await.unwrap();
+    let leaves = cipherloop_server::export_leaves(&w.server.db_path).unwrap();
     assert_eq!(leaves.len(), 1);
     let outcome = w.root.apply_leaves(&leaves);
     assert_eq!(outcome[0].status, "removed");
@@ -308,7 +361,7 @@ async fn full_lifecycle() {
     w.packages.push(next);
 
     // Rollback: a server that only has an older manifest is rejected by agents that saw newer.
-    m1.manifest().await.unwrap();
+    m1.groups().await.unwrap();
     let stale = start_server(w.root.root_public_key()).await;
     for p in &w.packages[..3] {
         upload_update(&stale.url, p).await.unwrap();
@@ -323,7 +376,7 @@ async fn full_lifecycle() {
     )
     .unwrap();
     let m1_stale = Agent::load(&w.homes.path().join("m1"), None).unwrap();
-    let e = m1_stale.manifest().await.unwrap_err();
+    let e = m1_stale.groups().await.unwrap_err();
     assert!(format!("{e:#}").contains("rollback"), "{e:#}");
 
     // --- 7. disaster recovery: the root decrypts everything offline ---
@@ -374,14 +427,14 @@ async fn request_authentication() {
     let id = &w.ids["m1"];
     let client = reqwest::Client::new();
     let send = |ts: u64, nonce: Option<String>| {
-        let mut h = request::sign("m1", &id.ed_sk(), "GET", "/v1/manifest", &[], ts);
+        let mut h = request::sign("m1", &id.ed_sk(), "GET", "/v1/me", &[], ts);
         if let Some(n) = nonce {
-            let sig = request::signing_bytes("GET", "/v1/manifest", &[], ts, &n);
+            let sig = request::signing_bytes("GET", "/v1/me", &[], ts, &n);
             h[2].1 = n;
             h[3].1 =
                 cipherloop_core::encoding::b64_encode(&crypto::ed25519_sign(&id.ed_sk(), &sig));
         }
-        let mut rb = client.get(format!("{}/v1/manifest", w.server.url));
+        let mut rb = client.get(format!("{}/v1/me", w.server.url));
         for (k, v) in h {
             rb = rb.header(k, v);
         }
@@ -410,14 +463,14 @@ async fn request_authentication() {
     );
     // Unknown machine and missing headers.
     let r = client
-        .get(format!("{}/v1/manifest", w.server.url))
+        .get(format!("{}/v1/me", w.server.url))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     let other = Identity::generate("m9").unwrap();
     let agent = Agent::new(other, &w.server.url, w.root.root_public_key());
-    assert_eq!(status(agent.manifest().await), StatusCode::UNAUTHORIZED);
+    assert_eq!(status(agent.groups().await), StatusCode::UNAUTHORIZED);
 }
 
 // ---------- helpers ----------

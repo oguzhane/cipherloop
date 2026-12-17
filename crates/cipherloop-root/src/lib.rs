@@ -13,6 +13,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cipherloop_core::{
     blob::Blob,
+    cert::{GroupCert, MembershipCert},
     crypto::{
         self, Ed25519SigningKey, UMBRAL_SEED_LEN, UmbralSecretKey, UmbralSigner, umbral_pk_bytes,
         umbral_sk_from_seed,
@@ -22,7 +23,7 @@ use cipherloop_core::{
     leave::LeaveRequest,
     manifest::{
         GroupEntry, KfragEntry, MachineEntry, MachineStatus, Manifest, UpdatePackage,
-        kfrag_bundle_hash,
+        cert_bundle_hash, kfrag_bundle_hash,
     },
     sealed::{self, KdfParams, SealedFile},
     valid_name,
@@ -254,11 +255,22 @@ impl RootState {
             .groups
             .iter()
             .map(|(name, g)| {
+                let members: Vec<String> = g.members.iter().cloned().collect();
+                // The group version is derived from the last exported manifest: it increases
+                // by one whenever members or settings differ from what was published.
+                let gversion = match self.current.as_ref().and_then(|c| c.group(name)) {
+                    None => 1,
+                    Some(p) if p.members != members || p.share_history != g.share_history => {
+                        p.gversion + 1
+                    }
+                    Some(p) => p.gversion,
+                };
                 Ok(GroupEntry {
                     name: name.clone(),
+                    gversion,
                     gpk: umbral_pk_bytes(&self.group_secret(name)?.public_key()),
                     share_history: g.share_history,
-                    members: g.members.iter().cloned().collect(),
+                    members,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -274,6 +286,7 @@ impl RootState {
             machines: self.machines.values().cloned().collect(),
             groups,
             kfrag_bundle_hash: [0; 32],
+            cert_bundle_hash: [0; 32],
             root_sig: [0; 64],
         })
     }
@@ -310,9 +323,50 @@ impl RootState {
                 kfrag: crypto::generate_kfrag(&self.group_secret(group)?, &receiver, &signer),
             });
         }
+        let root_sk = self.root_signing_key();
+        let now = manifest.created_at;
+        let mut group_certs = Vec::new();
+        for g in &manifest.groups {
+            let prev = self
+                .current
+                .as_ref()
+                .and_then(|c| c.group(&g.name))
+                .map(|p| p.gversion);
+            if prev != Some(g.gversion) {
+                let mut c = GroupCert {
+                    group: g.name.clone(),
+                    gversion: g.gversion,
+                    gpk: g.gpk.clone(),
+                    root_umbral_verifying_pk: manifest.root_umbral_verifying_pk.clone(),
+                    issued_at: now,
+                    root_sig: [0; 64],
+                };
+                c.sign(&root_sk);
+                group_certs.push(c);
+            }
+        }
+        let mut membership_certs = Vec::new();
+        for k in &kfrags {
+            let mut c = MembershipCert {
+                group: k.group.clone(),
+                gversion_from: manifest.group(&k.group).expect("group exists").gversion,
+                machine_id: k.machine_id.clone(),
+                ed25519_pk: self.machines[&k.machine_id].ed25519_pk,
+                issued_at: now,
+                root_sig: [0; 64],
+            };
+            c.sign(&root_sk);
+            membership_certs.push(c);
+        }
         manifest.kfrag_bundle_hash = kfrag_bundle_hash(&kfrags);
-        manifest.sign(&self.root_signing_key());
-        let pkg = UpdatePackage { manifest, kfrags };
+        manifest.cert_bundle_hash = cert_bundle_hash(&group_certs, &membership_certs);
+        manifest.sign(&root_sk);
+        let pkg = UpdatePackage {
+            manifest,
+            kfrags,
+            group_certs,
+            membership_certs,
+        };
         pkg.verify(&self.root_public_key(), self.current.as_ref())
             .context("self-check of the exported package failed")?;
         self.current = Some(pkg.manifest.clone());
@@ -343,6 +397,15 @@ impl RootState {
                 if let Err(e) = b.verify_sender(&sender.ed25519_pk) {
                     r.status = "bad_signature";
                     r.error = Some(e.to_string());
+                    return r;
+                }
+                let c = &b.sender_cert;
+                if c.verify(&self.root_public_key()).is_err()
+                    || c.group != b.group
+                    || c.machine_id != b.sender_id
+                    || c.ed25519_pk != sender.ed25519_pk
+                {
+                    r.status = "bad_certificate";
                     return r;
                 }
                 let gsk = match self.group_secret(&b.group) {
@@ -420,7 +483,7 @@ pub fn read_blobs_from_db(path: &Path, filter: &BlobFilter) -> Result<Vec<Blob>>
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut stmt = conn.prepare(
         "SELECT blob_id, grp, sender_id, capsule, enc_dek, nonce, payload, payload_sha256,
-                sender_sig
+                sender_sig, sender_cert
          FROM blobs ORDER BY seq",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -434,6 +497,7 @@ pub fn read_blobs_from_db(path: &Path, filter: &BlobFilter) -> Result<Vec<Blob>>
             payload: r.get(6)?,
             payload_sha256: r.get(7)?,
             sender_sig: r.get(8)?,
+            sender_cert: r.get(9)?,
         })
     })?;
     let mut out = Vec::new();
@@ -456,6 +520,7 @@ struct RawBlob {
     payload: Vec<u8>,
     payload_sha256: Vec<u8>,
     sender_sig: Vec<u8>,
+    sender_cert: String,
 }
 
 impl RawBlob {
@@ -475,6 +540,7 @@ impl RawBlob {
                 .payload_sha256
                 .try_into()
                 .map_err(|_| anyhow!("bad hash"))?,
+            sender_cert: serde_json::from_str(&self.sender_cert)?,
             sender_sig: self
                 .sender_sig
                 .try_into()
@@ -513,13 +579,42 @@ mod tests {
         st.group_add("ops", &["m1".into(), "m2".into()]).unwrap();
         let p2 = st.export().unwrap();
         assert_eq!(p2.kfrags.len(), 2);
+        assert_eq!(p2.membership_certs.len(), 2);
+        assert_eq!(p2.group_certs.len(), 1);
+        assert_eq!(p2.group_certs[0].gversion, 1);
         p2.verify(&st.root_public_key(), Some(&p1.manifest))
             .unwrap();
 
         st.group_remove("ops", &["m2".into()]).unwrap();
         let p3 = st.export().unwrap();
         assert!(p3.kfrags.is_empty());
+        assert!(p3.membership_certs.is_empty());
         assert!(!p3.manifest.is_member("ops", "m2"));
+        assert_eq!(p3.manifest.group("ops").unwrap().gversion, 2);
+        assert_eq!(p3.group_certs.len(), 1);
+
+        // An unrelated change leaves ops' version and certificate untouched.
+        st.group_create("misc", false).unwrap();
+        let p4 = st.export().unwrap();
+        assert_eq!(p4.manifest.group("ops").unwrap().gversion, 2);
+        let certified: Vec<_> = p4.group_certs.iter().map(|c| c.group.as_str()).collect();
+        assert_eq!(certified, ["misc"]);
+
+        // Dropping or forging a certificate breaks the package.
+        let mut missing = p3.clone();
+        missing.group_certs.clear();
+        assert!(
+            missing
+                .verify(&st.root_public_key(), Some(&p2.manifest))
+                .is_err()
+        );
+        let mut forged = p2.clone();
+        forged.membership_certs[0].ed25519_pk = ed25519_generate().verifying_key().to_bytes();
+        assert!(
+            forged
+                .verify(&st.root_public_key(), Some(&p1.manifest))
+                .is_err()
+        );
     }
 
     #[test]
@@ -558,8 +653,10 @@ mod tests {
         let mut st = RootState::init();
         let (ed, _) = enroll(&mut st, "m1");
         st.group_create("ops", false).unwrap();
+        st.group_add("ops", &["m1".into()]).unwrap();
+        let pkg = st.export().unwrap();
         let gpk = st.group_secret("ops").unwrap().public_key();
-        let blob = Blob::seal("m1", &ed, "ops", &gpk, b"dr").unwrap();
+        let blob = Blob::seal(&pkg.membership_certs[0], &ed, &gpk, b"dr").unwrap();
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("root.clr");

@@ -43,13 +43,15 @@ flowchart TB
     enc["encoding<br/>Enc, b64"]
     cr["crypto<br/>Umbral · Ed25519 · AES-GCM · SHA-256"]
     man["manifest<br/>Manifest, UpdatePackage, verify_chain"]
+    cert["cert<br/>GroupCert, MembershipCert, MeResponse"]
     blob["blob<br/>Blob seal / open / verify"]
     req["request<br/>signed HTTP headers"]
     enr["enroll<br/>EnrollRequest, fingerprint"]
     lv["leave<br/>LeaveRequest"]
     sea["sealed<br/>Argon2id + AES-GCM files"]
-    man --> enc & cr
-    blob --> enc & cr
+    man --> enc & cr & cert
+    cert --> enc & cr
+    blob --> enc & cr & cert
     req --> enc & cr
     enr --> enc & cr
     lv --> enc & cr
@@ -66,7 +68,8 @@ flowchart TB
 | `error` | `error.rs` | `Error` | all |
 | `encoding` | `encoding.rs` | `Enc`, `b64` (serde helper), `b64_encode`, `b64_decode` | everything that signs or hashes |
 | `crypto` | `crypto.rs` | `random_bytes`, `sha256`, `ed25519_*`, `umbral_*`, `to/from_umbral_bytes`, `generate_kfrag`, `verify_kfrag`, `reencrypt`, `aead_seal`, `aead_open`, re-exported key types | all |
-| `manifest` | `manifest.rs` | `MachineStatus`, `MachineEntry`, `GroupEntry`, `Manifest`, `KfragEntry`, `kfrag_bundle_hash`, `UpdatePackage`, `verify_chain` | root builds it, server applies it, agent verifies it |
+| `manifest` | `manifest.rs` | `MachineStatus`, `MachineEntry`, `GroupEntry`, `Manifest`, `KfragEntry`, `kfrag_bundle_hash`, `cert_bundle_hash`, `UpdatePackage`, `verify_chain` | root builds it, server applies it (machines never receive it) |
+| `cert` | `cert.rs` | `GroupCert`, `MembershipCert`, `MyGroup`, `MeResponse` | root issues them, server stores and serves them, agent verifies them |
 | `blob` | `blob.rs` | `Blob`, `GetBlobResponse`, `BlobMeta`, `BlobExport`, `valid_blob_id` | agent seals and opens, server validates, root recovers |
 | `request` | `request.rs` | `H_*` header names, `MAX_SKEW_SECS`, `NONCE_TTL_SECS`, `signing_bytes`, `sign`, `RequestAuth` | agent signs, server verifies |
 | `enroll` | `enroll.rs` | `EnrollRequest`, `key_fingerprint` | agent creates, root verifies |
@@ -148,7 +151,7 @@ and the payload itself is encrypted with AES-GCM, which can bind blob metadata a
 ```mermaid
 flowchart TB
   subgraph RootHost["Root (air-gapped)"]
-    RK["Root Ed25519 key<br/>signs manifests"]
+    RK["Root Ed25519 key<br/>signs manifests and certificates"]
     RS["Root Umbral signer<br/>signs kfrags"]
     GSK["gsk per group<br/>makes kfrags, recovery"]
   end
@@ -165,8 +168,8 @@ flowchart TB
 
 | Key | Type | Owner | Stored as | Purpose |
 |---|---|---|---|---|
-| Root key | Ed25519 | root | 32-byte seed in `root.clr` | signs manifests. Machines and the server **pin** its public key (store it once and trust only it) |
-| Root signer | Umbral `Signer` (ECDSA, secp256k1) | root | seed + label `cipherloop/v1/root-signer` | signs kfrags. Its public key is published as `Manifest.root_umbral_verifying_pk` |
+| Root key | Ed25519 | root | 32-byte seed in `root.clr` | signs manifests and certificates. Machines and the server **pin** its public key (store it once and trust only it) |
+| Root signer | Umbral `Signer` (ECDSA, secp256k1) | root | seed + label `cipherloop/v1/root-signer` | signs kfrags. Its public key is published as `Manifest.root_umbral_verifying_pk` and in every `GroupCert` |
 | Group key `gsk`/`gpk` | Umbral key pair | root (`gsk`), everyone (`gpk`) | seed + label `cipherloop/v1/group` | one per group, never changed, never deleted |
 | Machine identity | Ed25519 | machine | seed in `keys.json` | authenticates requests and signs blobs, enrollment and leave requests |
 | Machine receiving key | Umbral key pair | machine | seed + label `cipherloop/v1/machine` | the target of that machine's kfrags; opens cfrags |
@@ -214,6 +217,9 @@ arrays. Decoding checks the exact length.
 |---|---|
 | `cipherloop/v1/manifest` | `Manifest::signing_bytes` |
 | `cipherloop/v1/kfrag-bundle` | `kfrag_bundle_hash` |
+| `cipherloop/v1/cert-bundle` | `cert_bundle_hash` |
+| `cipherloop/v1/group-cert` | `GroupCert::signing_bytes` |
+| `cipherloop/v1/membership-cert` | `MembershipCert::signing_bytes` |
 | `cipherloop/v1/blob` | `Blob::signing_bytes` |
 | `cipherloop/v1/payload` | payload AAD |
 | `cipherloop/v1/req` | `request::signing_bytes` |
@@ -230,6 +236,9 @@ The **manifest** is the root-signed membership list: every machine with its keys
 and every group with its public key and members. Each new manifest points to the previous one,
 forming a **hash chain**.
 
+The manifest is the **server's** source of truth. Machines never receive it. They get the
+certificates described in [§6.1](#61-certificates-for-members-cert) for their own groups only.
+
 ### Types
 
 ```text
@@ -241,12 +250,18 @@ Manifest {
   machines: [MachineEntry],         // sorted by id
   groups: [GroupEntry],             // sorted by name
   kfrag_bundle_hash: [u8; 32],      // binds the kfrags shipped with this version
+  cert_bundle_hash: [u8; 32],       // binds the certificates shipped with this version
   root_sig: [u8; 64],               // Ed25519 over signing_bytes()
 }
 MachineEntry { id, ed25519_pk: [u8; 32], umbral_pk: bytes, status: Active | Revoked }
-GroupEntry   { name, gpk: bytes, share_history: bool, members: [id] /* sorted */ }
+GroupEntry   { name, gversion: u64, gpk: bytes, share_history: bool, members: [id] /* sorted */ }
 KfragEntry   { group, machine_id, kfrag: bytes }
-UpdatePackage { manifest: Manifest, kfrags: [KfragEntry] /* sorted by (group, machine_id) */ }
+UpdatePackage {
+  manifest: Manifest,
+  kfrags: [KfragEntry],                 // new memberships, sorted by (group, machine_id)
+  group_certs: [GroupCert],             // new or changed groups, sorted by group
+  membership_certs: [MembershipCert],   // new memberships, sorted by (group, machine_id)
+}
 ```
 
 | Term | Plain meaning |
@@ -257,10 +272,11 @@ UpdatePackage { manifest: Manifest, kfrags: [KfragEntry] /* sorted by (group, ma
 | **Tombstone** | Revoked machines stay listed forever with `status: Revoked`, so their id and keys can never be reused |
 | **Membership** | A `(group, machine)` pair. `memberships()` returns them all |
 | **share_history** | If true, members added later may read blobs stored before they joined. The server enforces it |
+| **gversion** | Per-group version: starts at 1 and goes up by one whenever that group's members or `share_history` change. Members use it to detect rollback per group |
 | **kfrag bundle** | The kfrags for memberships that are **new** in this version. Existing members' kfrags are not re-sent |
 | **Bundle hash** | `kfrag_bundle_hash(entries)`, stored inside the signed manifest. Adding, dropping or swapping a kfrag breaks it |
-| **Update package** | What the root exports and the server applies: the manifest plus its kfrag bundle |
-| **Rollback** | Presenting an older manifest than one already seen, for example to hide a removal. Agents reject it with `Error::Rollback` |
+| **Update package** | What the root exports and the server applies: the manifest, its kfrag bundle and the new certificates |
+| **Rollback** | Presenting an older group version than one already seen, for example to hide a removal. Agents reject it with `Error::Rollback` |
 
 **Lookups.** `machine(id)`, `group(name)` and `is_member(group, id)` use binary search, which
 relies on the sort invariants below. `root_verifying_key()` parses the root signer's public key.
@@ -283,10 +299,36 @@ flowchart LR
 |---|---|
 | `verify_signature(root_pk)` | Ed25519 root signature over `signing_bytes()` |
 | `validate()` | `version ≥ 1`; genesis has a zero `prev_hash`; the root signer key parses; machines are sorted and unique; ids are valid; Umbral keys parse; no Ed25519 or Umbral key is used by two machines; groups are sorted and unique; names are valid; `gpk` parses; members are sorted, unique and **active** |
-| `verify_successor(prev)` | `version == prev.version + 1`; `prev_hash == prev.hash()`; the root signer is unchanged; no machine disappears; machine keys never change; revoked machines stay revoked; no group disappears; `gpk` never changes |
+| `verify_successor(prev)` | `version == prev.version + 1`; `prev_hash == prev.hash()`; the root signer is unchanged; no machine disappears; machine keys never change; revoked machines stay revoked; no group disappears; `gpk` never changes; `gversion` goes up by exactly one if members or `share_history` changed, otherwise stays the same; new groups start at 1 |
 | `verify_link(root_pk, prev)` | all three above; without `prev`, only genesis is accepted |
-| `verify_chain(root_pk, prev, chain)` | `verify_link` for each manifest in turn. Used when an agent catches up several versions |
-| `UpdatePackage::verify(root_pk, prev)` | `verify_link`; the bundle hash matches; the bundle is sorted and unique; the bundle equals **exactly** `memberships(new) − memberships(prev)`; each kfrag verifies against the root signer, the group's `gpk` and the member's Umbral key |
+| `verify_chain(root_pk, prev, chain)` | `verify_link` for each manifest in turn, to check a sequence of versions |
+| `UpdatePackage::verify(root_pk, prev)` | `verify_link`; both bundle hashes match; lists are sorted and unique; kfrags and membership certificates cover **exactly** `memberships(new) − memberships(prev)`; group certificates cover exactly the new or changed groups; each kfrag verifies against the root signer, the group's `gpk` and the member's Umbral key; each certificate is root-signed and matches the manifest (gpk, gversion, root signer, machine key, `gversion_from`) |
+
+### 6.1 Certificates for members (`cert`)
+
+Members only need their own groups' public keys and, for each blob they read, proof of who sent
+it. Instead of the full manifest, the root issues two small certificates:
+
+```text
+GroupCert      { group, gversion, gpk, root_umbral_verifying_pk, issued_at, root_sig }
+MembershipCert { group, gversion_from, machine_id, ed25519_pk, issued_at, root_sig }
+MyGroup        { group_cert, membership_cert }
+MeResponse     { machine_id, groups: [MyGroup] }      // GET /v1/me
+```
+
+| Term | Plain meaning |
+|---|---|
+| **GroupCert** | "Group G at version V has public key `gpk`, and cfrags are signed by this root signer." It has **no member list**. It's issued whenever a group is new or its `gversion` changes |
+| **MembershipCert** | "Machine M, with this signing key, joined group G at version V." Issued once per new membership. A sender attaches it to every blob |
+| **MeResponse** | The server's answer to `GET /v1/me`: the caller's **own** active memberships only |
+
+| Function | Checks |
+|---|---|
+| `GroupCert::verify(root_pk)` | valid name; `gversion ≥ 1`; both keys parse; root signature |
+| `MembershipCert::verify(root_pk)` | valid names; `gversion_from ≥ 1`; root signature |
+| `hash()` | SHA-256 of the signing bytes. The agent stores it per group to detect forks |
+
+Both are signed with the **root Ed25519 key**, the same pinned key that signs manifests.
 
 ---
 
@@ -304,6 +346,7 @@ Blob {
   nonce: [u8; 12],          // AES-GCM nonce for the payload
   payload: bytes,           // AES-256-GCM(DEK, data, aad)
   payload_sha256: [u8; 32],
+  sender_cert: MembershipCert, // root-signed proof that the sender is in `group`
   sender_sig: [u8; 64],     // Ed25519 by the sender
 }
 ```
@@ -316,15 +359,16 @@ flowchart LR
   DEK["DEK = random 32 bytes"] --> aes
   DEK --> um["umbral.encrypt(gpk, DEK)"] --> capsule & enc_dek
   payload --> h["sha256"] --> payload_sha256
-  sig["sender_sig = Ed25519(Enc(blob, blob_id, group, sender_id, capsule, enc_dek, nonce, payload_sha256))"]
+  sig["sender_sig = Ed25519(Enc(blob, blob_id, group, sender_id, capsule, enc_dek, nonce, payload_sha256, SHA-256(sender_cert)))"]
 ```
 
 **Operations**
 
 | Function | Who | Steps |
 |---|---|---|
-| `Blob::seal(sender_id, sender_sk, group, gpk, data)` | sender | random `blob_id`; random DEK (zeroized); `umbral_pre::encrypt(gpk, DEK)` → capsule + enc_dek; random nonce; AES-GCM with AAD; hash the payload; sign |
-| `verify_sender(sender_pk)` | server, member, root | blob id format, payload hash, Ed25519 signature |
+| `Blob::seal(sender_cert, sender_sk, gpk, data)` | sender | the signing key must match the certificate; group and sender come from the certificate; random `blob_id`; random DEK (zeroized); `umbral_pre::encrypt(gpk, DEK)` → capsule + enc_dek; random nonce; AES-GCM with AAD; hash the payload; attach the certificate; sign |
+| `verify_sender(sender_pk)` | server, root | blob id format, payload hash, Ed25519 signature |
+| `verify_sender_cert(root_pk, group_cert)` | member | `sender_cert` is root-signed and names this blob's group and sender; `group_cert` is for the same group; `sender_cert.gversion_from ≤ group_cert.gversion`; then `verify_sender` with the certified key. No directory of other machines is needed |
 | `open_reencrypted(my_sk, gpk, root_signer_vk, cfrag)` | member | parse the capsule and cfrag; **verify the cfrag** for (capsule, root signer, gpk, my public key); `decrypt_reencrypted` → DEK; open the payload |
 | `open_with_group_secret(gsk)` | root | `decrypt_original(gsk, capsule, enc_dek)` → DEK; open the payload |
 | `open_payload(dek)` (private) | both paths | DEK must be 32 bytes; recheck the payload hash; AES-GCM open with the AAD |
@@ -335,7 +379,8 @@ flowchart LR
 |---|---|
 | A fresh DEK and capsule per blob | one leaked DEK exposing other blobs |
 | AAD = `blob_id‖group‖sender_id` | the server moving a payload to another blob, group or sender |
-| `sender_sig` over all crypto fields | the server substituting a capsule, enc_dek, nonce or payload, or forging a sender |
+| `sender_sig` over all crypto fields and the certificate hash | the server substituting a capsule, enc_dek, nonce, payload or certificate, or forging a sender |
+| `sender_cert` (root-signed, group-specific) | a blob signed by a machine that was never a member of the group, including reuse of a certificate from another group |
 | `payload_sha256` | lets the signature cover large payloads cheaply; detects corruption early |
 | cfrag verification | a forged cfrag, or one made for another member, capsule or group |
 
@@ -419,7 +464,7 @@ so the error reveals nothing about which happened.
 | `BadSignature(&'static str)` | an Ed25519 signature, a kfrag or a cfrag fails verification; the label names which |
 | `Crypto(String)` | encryption or decryption fails: wrong key, tampered ciphertext or AAD |
 | `Decode(String)` | bytes can't be parsed (keys, Umbral objects, base64, JSON) |
-| `Rollback { seen, got }` | an agent is shown a manifest older than one it already verified |
+| `Rollback { seen, got }` | an agent is shown a group version older than one it already verified |
 
 ---
 
@@ -434,47 +479,54 @@ sequenceDiagram
   participant S as Server
   participant M2
   participant M5
-  Root->>S: UpdatePackage (Manifest vN + kfrags for M1, M2, M5)
+  Root->>S: UpdatePackage (Manifest vN + kfrags + GroupCert(ops) + MembershipCerts for M1, M2, M5)
   Note over S: UpdatePackage::verify(root_pk, current)
-  M2->>S: GET /v1/manifest (request::sign)
-  Note over M2: verify_chain → gpk_ops, is_member(ops, M2)
-  Note over M2: Blob::seal → DEK, capsule, enc_dek, nonce, payload, sender_sig
+  M2->>S: GET /v1/me (request::sign)
+  Note over M2: verify GroupCert(ops) + own MembershipCert, per-group rollback check
+  Note over M2: Blob::seal(cert_M2) → DEK, capsule, enc_dek, nonce, payload, sender_cert, sender_sig
   M2->>S: POST /v1/blobs (request::sign)
-  Note over S: RequestAuth::verify, verify_sender, membership
+  Note over S: RequestAuth::verify, verify_sender, sender_cert, membership
   M5->>S: GET /v1/blobs/{id} (request::sign)
   Note over S: verify_kfrag(kfrag_M5) → reencrypt(capsule) → cfrag
   S-->>M5: GetBlobResponse
-  Note over M5: verify_sender → open_reencrypted → invoice.pdf
+  Note over M5: verify_sender_cert → open_reencrypted → invoice.pdf
 ```
 
 1. **Publish membership (root).**
-   - Builds a `Manifest` listing `ops` with `gpk_ops` and members {M1, M2, M5}.
+   - Builds a `Manifest` listing `ops` (`gversion` 1) with `gpk_ops` and members {M1, M2, M5}.
    - Creates a `KfragEntry` for each new membership with `generate_kfrag(gsk_ops, pk_Mi, signer)`.
-   - Stores `kfrag_bundle_hash` in the manifest and signs it (`Manifest::sign`).
+   - Signs a `GroupCert` for `ops` and a `MembershipCert` for each new member.
+   - Stores `kfrag_bundle_hash` and `cert_bundle_hash` in the manifest and signs it
+     (`Manifest::sign`).
    - Exports an `UpdatePackage`.
 2. **Accept the update (server).**
    - `UpdatePackage::verify(root_pk, current)` checks the signature, chain, structure, the bundle
-     hash, exact coverage of new memberships, and every kfrag.
+     hashes, exact coverage of new memberships and changed groups, every kfrag and every
+     certificate.
    - If anything is off, the package is refused.
 3. **Encrypt (M2).**
-   - `verify_chain` advances its trusted manifest. A rollback raises `Error::Rollback`.
-   - It reads `gpk_ops` and confirms its own membership.
-   - `Blob::seal` creates a fresh DEK, `capsule + enc_dek` under `gpk_ops`, and the AES-GCM payload
-     with AAD `blob_id‖ops‖m2`, then the hash and `sender_sig`.
+   - Fetches `GET /v1/me`, which lists only its own groups. It verifies `GroupCert(ops)` and its
+     own `MembershipCert`, and checks `gversion` against the highest it has seen. A rollback raises
+     `Error::Rollback`.
+   - `Blob::seal(cert_M2, …)` creates a fresh DEK, `capsule + enc_dek` under `gpk_ops`, and the
+     AES-GCM payload with AAD `blob_id‖ops‖m2`, attaches `cert_M2`, then adds the hash and
+     `sender_sig`.
    - It uploads with `request::sign` headers.
 4. **Store (server).** `RequestAuth::verify` (plus skew and nonce checks); `sender_id` must equal
-   the caller; `verify_sender`; the capsule parses; M2 is an active member.
+   the caller; `verify_sender`; `sender_cert` is root-signed and matches M2 and `ops`; the
+   capsule parses; M2 is an active member.
 5. **Re-encrypt on read (server).** M5 is an active member and the history rule allows it.
    `verify_kfrag(kfrag_M5, signer, gpk_ops, pk_M5)`, then `reencrypt(capsule)` gives a cfrag.
 6. **Decrypt (M5).**
-   - `verify_sender` with M2's key from the verified manifest.
+   - `verify_sender_cert(root_pk, GroupCert(ops))`: `cert_M2` is root-signed, is for `ops` and
+     M2, and its key verifies `sender_sig`. M5 never needs to know who else is in `ops`.
    - `open_reencrypted(sk_M5, gpk_ops, root_signer_vk, cfrag)`: verify the cfrag, then
      `decrypt_reencrypted` gives the DEK, and AES-GCM with the AAD gives `invoice.pdf`.
 7. **Removal.** The root's next manifest omits M5 from `ops`; its bundle carries no kfrag for M5.
    The server deletes `kfrag_M5`. No cfrag can ever be produced for M5 again, and M5's own key
    can't open a capsule made under `gpk_ops`. Stored blobs are unchanged.
-8. **Disaster recovery (root).** For each blob in a `BlobExport`: `verify_sender`, then
-   `open_with_group_secret(gsk_ops)`. No server, kfrag or member is needed.
+8. **Disaster recovery (root).** For each blob in a `BlobExport`: `verify_sender` and the sender
+   certificate, then `open_with_group_secret(gsk_ops)`. No server, kfrag or member is needed.
 
 ---
 
@@ -483,8 +535,9 @@ sequenceDiagram
 1. **Sign canonical bytes, never JSON.** Every signature and hash goes through `Enc` with a unique
    domain tag.
 2. **Verification lives on the type.** Callers use `Manifest::verify_link`,
-   `UpdatePackage::verify`, `Blob::verify_sender`, `EnrollRequest::verify` and
-   `LeaveRequest::verify` instead of re-implementing checks.
+   `UpdatePackage::verify`, `GroupCert::verify`, `MembershipCert::verify`,
+   `Blob::verify_sender_cert`, `EnrollRequest::verify` and `LeaveRequest::verify` instead of
+   re-implementing checks.
 3. **Sorted, unique lists.** Machines, groups, members and kfrag bundles are sorted. This makes
    encodings deterministic and lookups binary searches.
 4. **Append-only identity.**
@@ -492,19 +545,22 @@ sequenceDiagram
    - Keys never change.
    - Revoked stays revoked.
    - `gpk` never changes, so old blobs stay decryptable by the root.
-5. **Exact kfrag coverage.** An update carries kfrags for **exactly** the memberships it adds,
-   each bound to the root signer, the group and the receiving machine.
-6. **One key per blob.** The DEK is random per blob and never derived from another key.
-7. **Umbral protects keys, AES-GCM protects data.** Only the 32-byte DEK goes through Umbral; the
+5. **Exact kfrag and certificate coverage.** An update carries kfrags and membership
+   certificates for **exactly** the memberships it adds, and group certificates for exactly the
+   groups it creates or changes.
+6. **Minimal disclosure.** Members only ever handle certificates: their own groups' `GroupCert`s
+   and senders' `MembershipCert`s. The manifest stays on the server.
+7. **One key per blob.** The DEK is random per blob and never derived from another key.
+8. **Umbral protects keys, AES-GCM protects data.** Only the 32-byte DEK goes through Umbral; the
    payload uses AES-GCM so metadata can be bound as AAD.
-8. **No hidden I/O.** The crate is pure: callers decide where bytes come from and go.
-9. **Secrets are short-lived in memory.** DEKs, seeds and decrypted sealed files are held in
+9. **No hidden I/O.** The crate is pure: callers decide where bytes come from and go.
+10. **Secrets are short-lived in memory.** DEKs, seeds and decrypted sealed files are held in
    `Zeroizing` buffers.
 
 **Out of scope for the core (handled elsewhere or not at all):**
 - Enforcing membership and the history policy (server).
 - Deleting kfrags (server).
-- Persisting the last seen manifest (agent).
+- Persisting the highest group versions seen (agent).
 - Passphrase handling (CLIs).
 - Transport security (a TLS proxy).
 
@@ -512,14 +568,15 @@ sequenceDiagram
 
 ## 13. Tests
 
-`cargo test -p cipherloop-core` runs 15 unit tests:
+`cargo test -p cipherloop-core` runs 18 unit tests:
 
 | Module | Tests |
 |---|---|
 | `encoding` | field boundaries are unambiguous; domain tags separate encodings |
 | `crypto` | AEAD rejects a wrong AAD; a kfrag is bound to its receiver, group and signer; seed derivation is deterministic and differs by label |
 | `manifest` | chain verification (wrong root key, wrong `prev_hash`, tampered field, skipped version, full chain); non-active members rejected |
-| `blob` | round trip for member and recovery paths; unique capsule and payload per blob; another member's cfrag fails; another blob's cfrag fails; tampered payload, group and enc_dek are detected; a wrong sender key or wrong `gsk` fails |
+| `cert` | group and membership certificates: valid signature, wrong root, tampered version, key, group; `gversion_from = 0` rejected |
+| `blob` | sender certificate checks (wrong group certificate, older group version, other root, certificate swapped from another group, sealing with a mismatched key); round trip for member and recovery paths; unique capsule and payload per blob; another member's cfrag fails; another blob's cfrag fails; tampered payload, group and enc_dek are detected; a wrong sender key or wrong `gsk` fails |
 | `enroll` | a swapped Umbral key breaks the self-signature |
 | `request` | method, path, query and body are all bound |
 | `sealed` | round trip; a wrong passphrase fails |
@@ -553,13 +610,16 @@ End-to-end behaviour (revocation, history policy, rollback, recovery) is covered
 | Hash chain | Each manifest stores the previous manifest's hash |
 | kfrag | Key fragment: re-encryption key from a group to one machine |
 | Label | Text that separates keys derived from seeds |
-| Manifest | Root-signed list of machines, groups and members |
+| GroupCert | Root-signed public parameters of one group version (`gpk`, `gversion`, root signer); no member list |
+| gversion | Per-group version, incremented when a group's membership or settings change |
+| Manifest | Root-signed list of machines, groups and members; kept by the server, never sent to machines |
+| MembershipCert | Root-signed proof that a machine (and its signing key) joined a group; attached to blobs |
 | Membership | A (group, machine) pair |
 | Nonce | A once-only value: AES-GCM nonces, and request nonces for replay protection |
 | Pinning | Trusting only one specific root public key, configured in advance |
 | Proxy re-encryption (PRE) | A proxy converts ciphertexts from one key to another without being able to decrypt |
 | Replay | Resending a captured request; blocked by nonces and timestamps |
-| Rollback | Showing an older manifest; rejected by agents |
+| Rollback | Showing an older group version; rejected by agents |
 | Root signer | The root's Umbral signing key that authenticates kfrags |
 | Salt | Random per-file input to Argon2id |
 | Sealed file | Passphrase-encrypted file (Argon2id + AES-GCM) |

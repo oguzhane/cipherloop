@@ -113,7 +113,7 @@ enum GroupCmd {
         #[arg(value_parser = ["on", "off"])]
         value: String,
     },
-    /// Apply member-signed leave requests exported from the server (`GET /v1/leaves`).
+    /// Apply member-signed leave requests exported with `cipherloop-server leaves`.
     ApplyLeaves { file: PathBuf },
 }
 

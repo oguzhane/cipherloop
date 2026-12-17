@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
+    cert::{GroupCert, MembershipCert},
     crypto::{self, UmbralPublicKey},
     encoding::{Enc, b64},
     error::invalid,
@@ -14,6 +15,7 @@ use crate::{
 
 const D_MANIFEST: &str = "cipherloop/v1/manifest";
 const D_BUNDLE: &str = "cipherloop/v1/kfrag-bundle";
+const D_CERT_BUNDLE: &str = "cipherloop/v1/cert-bundle";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +37,8 @@ pub struct MachineEntry {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GroupEntry {
     pub name: String,
+    /// Starts at 1 and increases whenever `members` or `share_history` change.
+    pub gversion: u64,
     #[serde(with = "b64")]
     pub gpk: Vec<u8>,
     pub share_history: bool,
@@ -56,6 +60,9 @@ pub struct Manifest {
     pub groups: Vec<GroupEntry>,
     #[serde(with = "b64")]
     pub kfrag_bundle_hash: [u8; 32],
+    /// Binds the group and membership certificates issued with this version.
+    #[serde(with = "b64")]
+    pub cert_bundle_hash: [u8; 32],
     #[serde(with = "b64")]
     pub root_sig: [u8; 64],
 }
@@ -77,6 +84,7 @@ impl Manifest {
         e.u64(self.groups.len() as u64);
         for g in &self.groups {
             e.str(&g.name)
+                .u64(g.gversion)
                 .bytes(&g.gpk)
                 .bool(g.share_history)
                 .u64(g.members.len() as u64);
@@ -84,7 +92,8 @@ impl Manifest {
                 e.str(m);
             }
         }
-        e.bytes(&self.kfrag_bundle_hash);
+        e.bytes(&self.kfrag_bundle_hash)
+            .bytes(&self.cert_bundle_hash);
         e.finish()
     }
 
@@ -169,6 +178,9 @@ impl Manifest {
             if !valid_name(&g.name) {
                 return Err(invalid(format!("invalid group name {:?}", g.name)));
             }
+            if g.gversion == 0 {
+                return Err(invalid(format!("group {} must have gversion >= 1", g.name)));
+            }
             crypto::umbral_pk_from(&g.gpk)?;
             for w in g.members.windows(2) {
                 if w[0] >= w[1] {
@@ -228,6 +240,26 @@ impl Manifest {
             if g.gpk != pg.gpk {
                 return Err(invalid(format!("group {} key changed", pg.name)));
             }
+            let changed = g.members != pg.members || g.share_history != pg.share_history;
+            let want = if changed {
+                pg.gversion + 1
+            } else {
+                pg.gversion
+            };
+            if g.gversion != want {
+                return Err(invalid(format!(
+                    "group {} must have gversion {want}, got {}",
+                    g.name, g.gversion
+                )));
+            }
+        }
+        for g in &self.groups {
+            if prev.group(&g.name).is_none() && g.gversion != 1 {
+                return Err(invalid(format!(
+                    "new group {} must start at gversion 1",
+                    g.name
+                )));
+            }
         }
         Ok(())
     }
@@ -262,12 +294,34 @@ pub fn kfrag_bundle_hash(entries: &[KfragEntry]) -> [u8; 32] {
     crypto::sha256(&e.finish())
 }
 
-/// What the root exports and the server applies: a manifest plus kfrags for new memberships.
+pub fn cert_bundle_hash(
+    group_certs: &[GroupCert],
+    membership_certs: &[MembershipCert],
+) -> [u8; 32] {
+    let mut e = Enc::new(D_CERT_BUNDLE);
+    e.u64(group_certs.len() as u64);
+    for c in group_certs {
+        e.bytes(&c.hash()).bytes(&c.root_sig);
+    }
+    e.u64(membership_certs.len() as u64);
+    for c in membership_certs {
+        e.bytes(&c.hash()).bytes(&c.root_sig);
+    }
+    crypto::sha256(&e.finish())
+}
+
+/// What the root exports and the server applies: the full manifest (for the server only),
+/// kfrags and membership certificates for new memberships, and group certificates for groups
+/// that are new or changed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdatePackage {
     pub manifest: Manifest,
     /// Sorted by `(group, machine_id)`; exactly the memberships that are new in this version.
     pub kfrags: Vec<KfragEntry>,
+    /// Sorted by group; exactly the groups that are new or whose `gversion` changed.
+    pub group_certs: Vec<GroupCert>,
+    /// Sorted by `(group, machine_id)`; exactly the memberships that are new in this version.
+    pub membership_certs: Vec<MembershipCert>,
 }
 
 impl UpdatePackage {
@@ -295,6 +349,7 @@ impl UpdatePackage {
                 "kfrag bundle must cover exactly the new memberships",
             ));
         }
+        self.verify_certs(root_pk, prev, &new_members)?;
         let signer_vk = m.root_verifying_key()?;
         for k in &self.kfrags {
             let g = m
@@ -309,6 +364,83 @@ impl UpdatePackage {
                 &crypto::umbral_pk_from(&g.gpk)?,
                 &crypto::umbral_pk_from(&mach.umbral_pk)?,
             )?;
+        }
+        Ok(())
+    }
+
+    fn verify_certs(
+        &self,
+        root_pk: &[u8; 32],
+        prev: Option<&Manifest>,
+        new_members: &BTreeSet<(String, String)>,
+    ) -> Result<()> {
+        let m = &self.manifest;
+        if cert_bundle_hash(&self.group_certs, &self.membership_certs) != m.cert_bundle_hash {
+            return Err(invalid("certificate bundle hash mismatch"));
+        }
+        for w in self.group_certs.windows(2) {
+            if w[0].group >= w[1].group {
+                return Err(invalid("group certificates must be sorted and unique"));
+            }
+        }
+        let changed: BTreeSet<&str> = m
+            .groups
+            .iter()
+            .filter(|g| {
+                prev.and_then(|p| p.group(&g.name)).map(|pg| pg.gversion) != Some(g.gversion)
+            })
+            .map(|g| g.name.as_str())
+            .collect();
+        let certified: BTreeSet<&str> = self.group_certs.iter().map(|c| c.group.as_str()).collect();
+        if certified != changed {
+            return Err(invalid(
+                "group certificates must cover exactly the new or changed groups",
+            ));
+        }
+        for c in &self.group_certs {
+            c.verify(root_pk)?;
+            let g = m
+                .group(&c.group)
+                .ok_or_else(|| invalid("group cert for unknown group"))?;
+            if c.gversion != g.gversion
+                || c.gpk != g.gpk
+                || c.root_umbral_verifying_pk != m.root_umbral_verifying_pk
+            {
+                return Err(invalid(format!(
+                    "group certificate for {} does not match",
+                    c.group
+                )));
+            }
+        }
+        for w in self.membership_certs.windows(2) {
+            if (&w[0].group, &w[0].machine_id) >= (&w[1].group, &w[1].machine_id) {
+                return Err(invalid("membership certificates must be sorted and unique"));
+            }
+        }
+        let certified: BTreeSet<_> = self
+            .membership_certs
+            .iter()
+            .map(|c| (c.group.clone(), c.machine_id.clone()))
+            .collect();
+        if &certified != new_members {
+            return Err(invalid(
+                "membership certificates must cover exactly the new memberships",
+            ));
+        }
+        for c in &self.membership_certs {
+            c.verify(root_pk)?;
+            let g = m
+                .group(&c.group)
+                .ok_or_else(|| invalid("membership cert for unknown group"))?;
+            let mach = m
+                .machine(&c.machine_id)
+                .ok_or_else(|| invalid("membership cert for unknown machine"))?;
+            if c.gversion_from != g.gversion || c.ed25519_pk != mach.ed25519_pk {
+                return Err(invalid(format!(
+                    "membership certificate for {}/{} does not match",
+                    c.group, c.machine_id
+                )));
+            }
         }
         Ok(())
     }
@@ -344,6 +476,7 @@ mod tests {
             machines: vec![],
             groups: vec![],
             kfrag_bundle_hash: kfrag_bundle_hash(&[]),
+            cert_bundle_hash: cert_bundle_hash(&[], &[]),
             root_sig: [0; 64],
         };
         m.sign(root);
@@ -401,6 +534,7 @@ mod tests {
         });
         m.groups.push(GroupEntry {
             name: "ops".into(),
+            gversion: 1,
             gpk: umbral_pk_bytes(&UmbralSecretKey::random().public_key()),
             share_history: false,
             members: vec!["m1".into()],

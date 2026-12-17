@@ -67,13 +67,8 @@ enum Cmd {
     },
     /// Leave a group (takes effect on the server immediately).
     Leave { group: String },
-    /// Export pending leave requests for the root (`cipherloop-root group apply-leaves`).
-    Leaves {
-        #[arg(long)]
-        out: PathBuf,
-    },
-    /// Show the verified current manifest.
-    Manifest,
+    /// Show this machine's groups (verified root-signed certificates only).
+    Groups,
     /// Admin: upload a root-signed update package to a server.
     Upload {
         package: PathBuf,
@@ -176,22 +171,11 @@ async fn main() -> Result<()> {
             agent.leave(group).await?;
             println!("left {group}");
         }
-        Cmd::Leaves { out } => {
-            let leaves = agent.leaves().await?;
-            std::fs::write(out, serde_json::to_vec_pretty(&leaves)?)?;
-            println!(
-                "{} leave request(s) written to {}",
-                leaves.len(),
-                out.display()
-            );
-        }
-        Cmd::Manifest => {
-            let m = agent.manifest().await?;
-            println!("version {}", m.version);
-            for g in &m.groups {
+        Cmd::Groups => {
+            for g in agent.groups().await? {
                 println!(
-                    "  {} share_history={} members={:?}",
-                    g.name, g.share_history, g.members
+                    "{}\tgversion={}\tmember_since={}",
+                    g.group_cert.group, g.group_cert.gversion, g.membership_cert.gversion_from
                 );
             }
         }

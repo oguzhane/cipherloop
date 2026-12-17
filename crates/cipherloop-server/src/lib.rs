@@ -21,9 +21,10 @@ use axum::{
 };
 use cipherloop_core::{
     blob::{Blob, BlobExport, BlobMeta, GetBlobResponse, valid_blob_id},
+    cert::MeResponse,
     crypto,
     leave::LeaveRequest,
-    manifest::{MachineEntry, MachineStatus, Manifest, UpdatePackage},
+    manifest::{MachineEntry, MachineStatus, UpdatePackage},
     now_unix,
     request::{self, MAX_SKEW_SECS, NONCE_TTL_SECS, RequestAuth},
 };
@@ -65,12 +66,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/health", get(|| async { "ok" }))
         .route("/v1/admin/update", post(admin_update))
-        .route("/v1/manifest", get(get_manifest))
+        .route("/v1/me", get(get_me))
         .route("/v1/blobs", post(put_blob))
         .route("/v1/blobs/{id}", get(get_blob))
         .route("/v1/groups/{group}/blobs", get(list_blobs))
         .route("/v1/groups/{group}/leave", post(leave))
-        .route("/v1/leaves", get(get_leaves))
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }
@@ -87,6 +87,12 @@ pub fn export_blobs(
         exported_at: now_unix(),
         blobs: db.export_blobs(group, since, ids)?,
     })
+}
+
+/// Reads pending leave requests for the root (`cipherloop-root group apply-leaves`).
+/// Operator-only: there is no HTTP endpoint, so machines cannot list who left which group.
+pub fn export_leaves(db_path: &Path) -> anyhow::Result<Vec<LeaveRequest>> {
+    Db::open(db_path)?.leaves()
 }
 
 // ---------- errors ----------
@@ -222,27 +228,19 @@ async fn admin_update(
     }))
 }
 
-#[derive(Deserialize)]
-struct ManifestQuery {
-    version: Option<u64>,
-}
-
-async fn get_manifest(
+/// The caller's own groups only: no other machines, groups or member lists.
+async fn get_me(
     State(st): State<Arc<AppState>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    Query(q): Query<ManifestQuery>,
-) -> ApiResult<Json<Manifest>> {
-    authenticate(&st, &method, &uri, &headers, &[])?;
-    let db = st.db();
-    let m = match q.version {
-        Some(v) => db.manifest(v),
-        None => db.current_manifest(),
-    }
-    .map_err(internal)?
-    .ok_or_else(not_found)?;
-    Ok(Json(m))
+) -> ApiResult<Json<MeResponse>> {
+    let machine = authenticate(&st, &method, &uri, &headers, &[])?;
+    let groups = st.db().my_groups(&machine.id).map_err(internal)?;
+    Ok(Json(MeResponse {
+        machine_id: machine.id,
+        groups,
+    }))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -274,6 +272,17 @@ async fn put_blob(
     }
     blob.verify_sender(&machine.ed25519_pk)
         .map_err(bad_request)?;
+    let cert = &blob.sender_cert;
+    cert.verify(&st.cfg.root_pk).map_err(bad_request)?;
+    if cert.group != blob.group
+        || cert.machine_id != machine.id
+        || cert.ed25519_pk != machine.ed25519_pk
+    {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "sender certificate does not match",
+        ));
+    }
     crypto::from_umbral_bytes::<crypto::Capsule>(&blob.capsule, "capsule").map_err(bad_request)?;
     let db = st.db();
     if active_membership(&db, &blob.group, &machine.id)?.is_none() {
@@ -393,14 +402,4 @@ async fn leave(
     db.leave(&req, now_unix()).map_err(internal)?;
     tracing::info!(group, machine = machine.id, "member left group");
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_leaves(
-    State(st): State<Arc<AppState>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-) -> ApiResult<Json<Vec<LeaveRequest>>> {
-    authenticate(&st, &method, &uri, &headers, &[])?;
-    Ok(Json(st.db().leaves().map_err(internal)?))
 }

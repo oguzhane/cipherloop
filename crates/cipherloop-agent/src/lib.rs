@@ -1,6 +1,8 @@
-//! Machine agent: holds the machine's static keys, verifies manifests, encrypts and decrypts.
+//! Machine agent: holds the machine's static keys, verifies root-signed group certificates,
+//! encrypts and decrypts.
 
 use std::{
+    collections::BTreeMap,
     fmt, fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -10,6 +12,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use cipherloop_core::{
     Error as CoreError,
     blob::{Blob, BlobMeta, GetBlobResponse},
+    cert::{MeResponse, MyGroup},
     crypto::{
         self, Ed25519SigningKey, UMBRAL_SEED_LEN, UmbralSecretKey, umbral_pk_bytes,
         umbral_sk_from_seed,
@@ -17,7 +20,7 @@ use cipherloop_core::{
     encoding::b64,
     enroll::EnrollRequest,
     leave::LeaveRequest,
-    manifest::{Manifest, UpdatePackage, verify_chain},
+    manifest::UpdatePackage,
     now_unix, request,
     sealed::{self, KdfParams, SealedFile},
     valid_name,
@@ -67,13 +70,22 @@ impl Identity {
     }
 }
 
-/// Non-secret local state: server, pinned root key and the last verified manifest.
+/// Highest verified version of one group, used to detect rollback and forks.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeenGroup {
+    pub gversion: u64,
+    #[serde(with = "b64")]
+    pub cert_hash: [u8; 32],
+}
+
+/// Non-secret local state: server, pinned root key and the highest group versions seen.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LocalState {
     pub server: String,
     #[serde(with = "b64")]
     pub root_pk: [u8; 32],
-    pub last_manifest: Option<Manifest>,
+    #[serde(default)]
+    pub groups: BTreeMap<String, SeenGroup>,
 }
 
 /// Non-2xx response from the server.
@@ -111,14 +123,14 @@ pub struct Agent {
     server: String,
     root_pk: [u8; 32],
     home: Option<PathBuf>,
-    last: Mutex<Option<Manifest>>,
+    seen: Mutex<BTreeMap<String, SeenGroup>>,
     http: reqwest::Client,
 }
 
 impl Agent {
     /// In-memory agent (state is not persisted).
     pub fn new(identity: Identity, server: &str, root_pk: [u8; 32]) -> Self {
-        Self::build(identity, server, root_pk, None, None)
+        Self::build(identity, server, root_pk, None, BTreeMap::new())
     }
 
     fn build(
@@ -126,14 +138,14 @@ impl Agent {
         server: &str,
         root_pk: [u8; 32],
         home: Option<PathBuf>,
-        last: Option<Manifest>,
+        seen: BTreeMap<String, SeenGroup>,
     ) -> Self {
         Agent {
             identity,
             server: server.trim_end_matches('/').to_owned(),
             root_pk,
             home,
-            last: Mutex::new(last),
+            seen: Mutex::new(seen),
             http: reqwest::Client::new(),
         }
     }
@@ -164,7 +176,13 @@ impl Agent {
             None => keys.to_vec(),
         };
         write_private(&home.join(KEYS_FILE), &keys_file)?;
-        let agent = Self::build(identity, server, root_pk, Some(home.to_owned()), None);
+        let agent = Self::build(
+            identity,
+            server,
+            root_pk,
+            Some(home.to_owned()),
+            BTreeMap::new(),
+        );
         agent.save_state()?;
         Ok(agent)
     }
@@ -188,7 +206,7 @@ impl Agent {
             &st.server,
             st.root_pk,
             Some(home.to_owned()),
-            st.last_manifest,
+            st.groups,
         ))
     }
 
@@ -207,7 +225,7 @@ impl Agent {
         let st = LocalState {
             server: self.server.clone(),
             root_pk: self.root_pk,
-            last_manifest: self.last.lock().unwrap().clone(),
+            groups: self.seen.lock().unwrap().clone(),
         };
         write_private(&home.join(STATE_FILE), &serde_json::to_vec_pretty(&st)?)
     }
@@ -253,62 +271,89 @@ impl Agent {
             .await?)
     }
 
-    // ---------- manifest ----------
+    // ---------- groups ----------
 
-    /// Fetches the latest manifest and verifies the chain from the last one this machine has
-    /// seen. Rejects rollbacks and forks, and persists the new head.
-    pub async fn manifest(&self) -> Result<Manifest> {
-        let latest: Manifest = self.get_json("/v1/manifest").await?;
-        let last = self.last.lock().unwrap().clone();
-        let start = match &last {
-            Some(l) if latest.version < l.version => {
-                return Err(CoreError::Rollback {
-                    seen: l.version,
-                    got: latest.version,
+    /// Fetches this machine's groups and verifies every certificate against the pinned root key.
+    ///
+    /// Only the caller's own groups are returned; the machine never sees other groups or member
+    /// lists. A group version lower than one already seen (rollback), or the same version with
+    /// different content (fork), is rejected. New highs are persisted.
+    pub async fn groups(&self) -> Result<Vec<MyGroup>> {
+        let me: MeResponse = self.get_json("/v1/me").await?;
+        ensure!(
+            me.machine_id == self.id(),
+            "server answered for another machine"
+        );
+        let my_pk = self.identity.ed_sk().verifying_key().to_bytes();
+        let mut seen = self.seen.lock().unwrap().clone();
+        let mut names = std::collections::BTreeSet::new();
+        for g in &me.groups {
+            let (gc, mc) = (&g.group_cert, &g.membership_cert);
+            ensure!(
+                names.insert(gc.group.clone()),
+                "duplicate group {}",
+                gc.group
+            );
+            gc.verify(&self.root_pk).context("group certificate")?;
+            mc.verify(&self.root_pk).context("membership certificate")?;
+            ensure!(
+                mc.group == gc.group && mc.machine_id == self.id() && mc.ed25519_pk == my_pk,
+                "membership certificate for {} is not this machine's",
+                gc.group
+            );
+            ensure!(
+                mc.gversion_from <= gc.gversion,
+                "membership newer than group {}",
+                gc.group
+            );
+            let hash = gc.hash();
+            match seen.get(&gc.group) {
+                Some(s) if gc.gversion < s.gversion => {
+                    return Err(CoreError::Rollback {
+                        seen: s.gversion,
+                        got: gc.gversion,
+                    })
+                    .with_context(|| format!("group {}", gc.group));
                 }
-                .into());
+                Some(s) if gc.gversion == s.gversion && hash != s.cert_hash => {
+                    bail!(
+                        "group {} fork detected at version {}",
+                        gc.group,
+                        gc.gversion
+                    );
+                }
+                _ => {}
             }
-            Some(l) if latest.version == l.version => {
-                ensure!(
-                    latest.hash() == l.hash(),
-                    "manifest fork detected at v{}",
-                    l.version
-                );
-                return Ok(latest);
-            }
-            Some(l) => l.version + 1,
-            None => 1,
-        };
-        let mut chain = Vec::new();
-        for v in start..latest.version {
-            chain.push(
-                self.get_json::<Manifest>(&format!("/v1/manifest?version={v}"))
-                    .await?,
+            seen.insert(
+                gc.group.clone(),
+                SeenGroup {
+                    gversion: gc.gversion,
+                    cert_hash: hash,
+                },
             );
         }
-        chain.push(latest.clone());
-        verify_chain(&self.root_pk, last.as_ref(), &chain)
-            .context("manifest verification failed")?;
-        *self.last.lock().unwrap() = Some(latest.clone());
-        self.save_state()?;
-        Ok(latest)
+        if *self.seen.lock().unwrap() != seen {
+            *self.seen.lock().unwrap() = seen;
+            self.save_state()?;
+        }
+        Ok(me.groups)
+    }
+
+    async fn my_group(&self, group: &str) -> Result<MyGroup> {
+        self.groups()
+            .await?
+            .into_iter()
+            .find(|g| g.group_cert.group == group)
+            .ok_or_else(|| anyhow!("{} is not a member of {group}", self.id()))
     }
 
     // ---------- blobs ----------
 
     /// Encrypts `data` for `group` and uploads it. Returns the blob id.
     pub async fn put(&self, group: &str, data: &[u8]) -> Result<String> {
-        let m = self.manifest().await?;
-        let g = m
-            .group(group)
-            .ok_or_else(|| anyhow!("unknown group {group}"))?;
-        ensure!(
-            m.is_member(group, self.id()),
-            "{} is not a member of {group}",
-            self.id()
-        );
-        let gpk = crypto::umbral_pk_from(&g.gpk)?;
-        let blob = Blob::seal(self.id(), &self.identity.ed_sk(), group, &gpk, data)?;
+        let g = self.my_group(group).await?;
+        let gpk = crypto::umbral_pk_from(&g.group_cert.gpk)?;
+        let blob = Blob::seal(&g.membership_cert, &self.identity.ed_sk(), &gpk, data)?;
         self.send(Method::POST, "/v1/blobs", serde_json::to_vec(&blob)?)
             .await?;
         Ok(blob.blob_id)
@@ -316,21 +361,15 @@ impl Agent {
 
     /// Downloads a blob with a cfrag for this machine, verifies everything and decrypts it.
     pub async fn get(&self, blob_id: &str) -> Result<Opened> {
-        let m = self.manifest().await?;
         let resp: GetBlobResponse = self.get_json(&format!("/v1/blobs/{blob_id}")).await?;
         let blob = &resp.blob;
         ensure!(blob.blob_id == blob_id, "server returned a different blob");
-        let sender = m
-            .machine(&blob.sender_id)
-            .ok_or_else(|| anyhow!("blob sender {} is unknown", blob.sender_id))?;
-        blob.verify_sender(&sender.ed25519_pk)?;
-        let g = m
-            .group(&blob.group)
-            .ok_or_else(|| anyhow!("unknown group {}", blob.group))?;
+        let g = self.my_group(&blob.group).await?;
+        blob.verify_sender_cert(&self.root_pk, &g.group_cert)?;
         let data = blob.open_reencrypted(
             &self.identity.umbral_sk(),
-            &crypto::umbral_pk_from(&g.gpk)?,
-            &m.root_verifying_key()?,
+            &crypto::umbral_pk_from(&g.group_cert.gpk)?,
+            &crypto::umbral_pk_from(&g.group_cert.root_umbral_verifying_pk)?,
             &resp.cfrag,
         )?;
         Ok(Opened {
@@ -360,11 +399,6 @@ impl Agent {
         )
         .await?;
         Ok(())
-    }
-
-    /// Pending leave requests, to be carried to the root (`group apply-leaves`).
-    pub async fn leaves(&self) -> Result<Vec<LeaveRequest>> {
-        self.get_json("/v1/leaves").await
     }
 }
 

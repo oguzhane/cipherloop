@@ -15,14 +15,15 @@ secret key.
 | R4 | A unique secret per blob | A fresh random DEK and a fresh Umbral capsule per blob; a leaked DEK exposes one blob |
 | R5 | No group secret on members | Members hold only their own keys. Group secrets exist only on the root |
 | R6 | Disaster recovery | The root decrypts any blob with the group secret (`decrypt_original`), offline, without the server or any member |
+| R7 | Minimal disclosure | Members receive certificates for their own groups only; they never see other groups, member lists or the full manifest |
 
 ## 2. Parties and keys
 
 | Party | Secret material | Public material |
 |---|---|---|
 | Root (air-gapped) | Ed25519 root key; Umbral signer key; one Umbral group secret key `gsk` per group (stored as seeds inside the encrypted state file) | the manifest |
-| Machine | Ed25519 identity key; Umbral receiving key (stored as seeds in `keys.json`, mode 0600, optionally passphrase-encrypted) | pinned root Ed25519 public key; last verified manifest |
-| Server | **none** | manifests, kfrags, blobs |
+| Machine | Ed25519 identity key; Umbral receiving key (stored as seeds in `keys.json`, mode 0600, optionally passphrase-encrypted) | pinned root Ed25519 public key; its own verified group and membership certificates; highest `gversion` seen per group |
+| Server | **none** | manifests, certificates, kfrags, blobs |
 
 - Umbral secret keys are derived from 32-byte seeds with `SecretKeyFactory::make_key(label)`:
   - group key: `cipherloop/v1/group`
@@ -51,7 +52,7 @@ secret key.
 
 **Canonical encoding.** Everything signed or hashed uses `Enc(domain, fields…)`.
 - Each field is a big-endian `u32` length followed by its bytes; integers are 8-byte big endian.
-- The first field is a domain tag: `cipherloop/v1/{manifest,kfrag-bundle,blob,payload,req,leave,enroll}`.
+- The first field is a domain tag: `cipherloop/v1/{manifest,kfrag-bundle,cert-bundle,group-cert,membership-cert,blob,payload,req,leave,enroll}`.
 - JSON is a wire format only. Byte fields are standard base64.
 
 ## 4. Data formats
@@ -60,9 +61,11 @@ secret key.
 ```
 version, prev_hash, created_at, root_umbral_verifying_pk,
 machines: [{id, ed25519_pk, umbral_pk, status: active|revoked}]   sorted by id
-groups:   [{name, gpk, share_history, members: [id]}]             sorted by name, members sorted
-kfrag_bundle_hash, root_sig
+groups:   [{name, gversion, gpk, share_history, members: [id]}]   sorted by name, members sorted
+kfrag_bundle_hash, cert_bundle_hash, root_sig
 ```
+The manifest is the server's source of truth. **Machines never receive it**; they get
+certificates for their own groups instead (see below).
 - `hash = SHA-256(signing bytes)`. `prev_hash` of v1 is all zeros.
 - **Validity:**
   - Ids and names match `[a-z0-9][a-z0-9._-]{0,63}`.
@@ -72,18 +75,39 @@ kfrag_bundle_hash, root_sig
   - `prev_hash` matches and the root signer is unchanged.
   - Machines never disappear or change keys, and revoked machines stay revoked.
   - Groups never disappear and their `gpk` never changes.
+  - `gversion` starts at 1. It goes up by exactly one when a group's members or `share_history`
+    change, and otherwise stays the same.
+
+### Certificates (root-signed, given to members)
+```
+GroupCert      {group, gversion, gpk, root_umbral_verifying_pk, issued_at, root_sig}
+MembershipCert {group, gversion_from, machine_id, ed25519_pk, issued_at, root_sig}
+```
+- **`GroupCert`:** issued whenever a group is new or its `gversion` changes. A member uses it to
+  encrypt (`gpk`) and to verify cfrags (`root_umbral_verifying_pk`). It contains **no member
+  list**.
+- **`MembershipCert`:** issued for every new membership. It proves the machine with that signing
+  key joined the group at `gversion_from`. Senders attach it to blobs.
+- **Signing:** `Enc("…/group-cert", …)` and `Enc("…/membership-cert", …)`, signed with the root
+  Ed25519 key.
 
 ### Update package
-- `{manifest, kfrags: [{group, machine_id, kfrag}]}`, sorted by `(group, machine_id)`.
-- The bundle must contain **exactly** the memberships that are new compared with the previous
-  manifest, and its hash must equal `manifest.kfrag_bundle_hash`.
+- `{manifest, kfrags, group_certs, membership_certs}`. Lists are sorted by `(group, machine_id)`,
+  or by `group` for group certificates.
+- `kfrags` and `membership_certs` must cover **exactly** the memberships that are new compared
+  with the previous manifest. `group_certs` must cover exactly the groups that are new or whose
+  `gversion` changed.
+- Their hashes must equal `manifest.kfrag_bundle_hash` and `manifest.cert_bundle_hash`.
 - Each kfrag must verify against the root signer, the group's `gpk` and the member's key.
+- Each certificate must match the manifest (gpk, gversion, machine key) and carry a valid root
+  signature.
 
 ### Blob
 ```
 blob_id (32 hex chars, random), group, sender_id,
-capsule, enc_dek, nonce, payload, payload_sha256,
-sender_sig = Ed25519(Enc("…/blob", blob_id, group, sender_id, capsule, enc_dek, nonce, payload_sha256))
+capsule, enc_dek, nonce, payload, payload_sha256, sender_cert (MembershipCert),
+sender_sig = Ed25519(Enc("…/blob", blob_id, group, sender_id, capsule, enc_dek, nonce,
+                         payload_sha256, SHA-256(sender_cert)))
 payload = AES-256-GCM(DEK, data, aad = Enc("…/payload", blob_id, group, sender_id))
 ```
 
@@ -113,7 +137,8 @@ so the root can verify it offline.
 
 **The server applies an update atomically:**
 1. Verify the package against the current manifest.
-2. Store the manifest and upsert machines and groups.
+2. Store the manifest, upsert machines and groups, and store the group and membership
+   certificates.
 3. For every membership in the manifest:
    - kfrag in the bundle → store it; the membership becomes `active`. A new membership gets
      `access_from_seq` = the next blob sequence number.
@@ -122,19 +147,29 @@ so the root can verify it offline.
 4. For every server membership missing from the manifest: delete the kfrag; state → `removed`.
 5. Commit, then `wal_checkpoint(TRUNCATE)`. `secure_delete=ON` zeroes deleted kfrag bytes on disk.
 
+**Group view (`GET /v1/me`)**
+- The server returns only the caller's active memberships: `[{group_cert, membership_cert}]`.
+- The member verifies both certificates against the pinned root key, checks that the membership
+  certificate is its own, and checks rollback **per group**: it rejects a `gversion` below the
+  highest it has seen, or the same `gversion` with different content.
+
 **Put**
-- The member verifies the manifest chain, generates a DEK, Umbral-encrypts it to `gpk`, encrypts
-  the payload, signs and uploads.
-- The server checks: authentication, `sender_id` equals the caller, the caller is an active
-  member, the signature, the payload hash and size, and that the capsule parses.
+- The member takes `gpk` from its verified group certificate, generates a DEK, Umbral-encrypts it
+  to `gpk`, encrypts the payload, attaches its membership certificate, signs and uploads.
+- The server checks: authentication, `sender_id` equals the caller, the signature, the sender
+  certificate (root-signed, same group, same machine and key), the caller is an active member,
+  the payload hash and size, and that the capsule parses.
 
 **Get**
 - The server checks that the caller is an active member and that the history policy allows it:
   `share_history || blob.seq ≥ access_from_seq`. Otherwise it answers 404, the same as for a
   missing blob.
 - It verifies the stored kfrag and returns the blob with a fresh cfrag.
-- The member verifies the manifest, the sender (any machine in the manifest, including later
-  revoked ones), the sender signature and the cfrag, then decrypts.
+- The member checks the blob's `sender_cert`: it must be root-signed, name the blob's group and
+  sender, and have `gversion_from ≤` the member's group version. It then verifies `sender_sig`
+  with the certified key and the cfrag, and decrypts.
+- The member never needs a directory of other machines. A reader can prove the sender **was** a
+  member of the group; that it was still a member when sending is enforced by the server.
 
 **Removing or revoking a member**
 - The root exports a manifest without the member (revoke also marks the machine revoked and
@@ -144,8 +179,8 @@ so the root can verify it offline.
 
 **Leave**
 - The member posts a signed leave request, and the server deletes its kfrag immediately.
-- An operator fetches `GET /v1/leaves` and carries the requests to the root, which runs
-  `group apply-leaves` and `export`.
+- The operator runs `cipherloop-server leaves --out leaves.json` on the server host and carries
+  the file to the root, which runs `group apply-leaves` and `export`.
 
 **Join**
 - The root adds the member and the next export carries its kfrag.
@@ -154,21 +189,23 @@ so the root can verify it offline.
 
 **Disaster recovery**
 - `cipherloop-server export` writes blobs only (no kfrags), or the operator copies the database.
-- The data goes to the root by USB, where `cipherloop-root recover` verifies sender signatures,
-  decrypts with `gsk` and writes plaintext files plus `report.json`.
+- The data goes to the root by USB, where `cipherloop-root recover` verifies sender signatures and
+  certificates, decrypts with `gsk`, and writes plaintext files plus `report.json`.
 
 ## 6. Server API
 
 | Method & path | Auth | Purpose |
 |---|---|---|
 | `POST /v1/admin/update` | root signature | apply an update package (409 for stale versions) |
-| `GET /v1/manifest[?version=N]` | machine | latest or a specific manifest |
+| `GET /v1/me` | machine | the caller's own groups: group and membership certificates |
 | `POST /v1/blobs` | machine, active member | store a blob (201; 403 for non-members; 409 duplicate id) |
 | `GET /v1/blobs/{id}` | machine, active member + history policy | blob plus cfrag (404 otherwise) |
 | `GET /v1/groups/{g}/blobs?after=&limit=` | machine, active member | list visible blobs |
 | `POST /v1/groups/{g}/leave` | machine, active member | leave (204) |
-| `GET /v1/leaves` | machine | pending leave requests |
 | `GET /v1/health` | none | liveness |
+
+Machines have no endpoint for the full manifest or for other machines' leave requests. Leave
+requests are exported with the operator command `cipherloop-server leaves`.
 
 The server speaks plain HTTP. Put a TLS-terminating proxy in front of it in production.
 
@@ -181,8 +218,10 @@ The server speaks plain HTTP. Put a TLS-terminating proxy in front of it in prod
 | Non-member machine | Denied by the server and has no kfrag |
 | Leaked DEK | One blob |
 | Leaked active member key alone | Nothing, unless the server re-encrypts for it |
-| Server forging blobs or manifests | Detected by sender and root signatures and cfrag proofs |
-| Server rolling back the manifest | Detected by the agent (stored manifest head) |
+| Server forging blobs or certificates | Detected by sender and root signatures and cfrag proofs |
+| Server injecting a blob signed by a non-member | Rejected: the reader requires a root-signed membership certificate for the blob's group |
+| Server rolling back a group | Detected by the agent (highest `gversion` seen per group) |
+| Curious member | Learns only its own groups (name, `gpk`, version) and the ids and signing keys of senders in those groups |
 | Root, with a blob export or database copy | Decrypts everything (intended, R6) |
 
 **Trusted to the server:**
@@ -195,7 +234,8 @@ The server speaks plain HTTP. Put a TLS-terminating proxy in front of it in prod
   contain that kfrag, so encrypt them and expire them.
 - The server database together with an active member's key: exposes that member's groups.
 - Data a member already decrypted.
-- Metadata (sizes, timing, group names, access patterns).
+- Metadata visible to the server (sizes, timing, group names, access patterns).
+- Proving to a reader that a sender was **still** a member at send time (the server enforces it).
 
 **Root compromise** exposes every group. Keep the root air-gapped and the state file encrypted,
 keep at least two offline backups of `root.clr` (losing it makes recovery impossible), and

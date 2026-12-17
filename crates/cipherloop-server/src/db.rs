@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, path::Path};
 use anyhow::{Context, Result, anyhow, bail};
 use cipherloop_core::{
     blob::{Blob, BlobMeta},
+    cert::MyGroup,
     leave::LeaveRequest,
     manifest::{MachineEntry, MachineStatus, Manifest, UpdatePackage},
 };
@@ -53,9 +54,22 @@ CREATE TABLE IF NOT EXISTS blobs (
     nonce          BLOB NOT NULL,
     payload        BLOB NOT NULL,
     payload_sha256 BLOB NOT NULL,
-    sender_sig     BLOB NOT NULL
+    sender_sig     BLOB NOT NULL,
+    sender_cert    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS blobs_by_group ON blobs (grp, seq);
+-- Root-signed certificates handed to members (latest per group; one per membership).
+CREATE TABLE IF NOT EXISTS group_certs (
+    grp      TEXT PRIMARY KEY,
+    gversion INTEGER NOT NULL,
+    body     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS membership_certs (
+    grp     TEXT NOT NULL,
+    machine TEXT NOT NULL,
+    body    TEXT NOT NULL,
+    PRIMARY KEY (grp, machine)
+);
 CREATE TABLE IF NOT EXISTS leaves (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     grp        TEXT NOT NULL,
@@ -206,6 +220,19 @@ impl Db {
             )?;
         }
 
+        for c in &pkg.group_certs {
+            tx.execute(
+                "INSERT OR REPLACE INTO group_certs (grp, gversion, body) VALUES (?1, ?2, ?3)",
+                params![c.group, c.gversion, serde_json::to_string(c)?],
+            )?;
+        }
+        for c in &pkg.membership_certs {
+            tx.execute(
+                "INSERT OR REPLACE INTO membership_certs (grp, machine, body) VALUES (?1, ?2, ?3)",
+                params![c.group, c.machine_id, serde_json::to_string(c)?],
+            )?;
+        }
+
         let next_seq = next_blob_seq(&tx)?;
         let bundle: BTreeMap<_, _> = pkg
             .kfrags
@@ -323,8 +350,8 @@ impl Db {
     pub fn insert_blob(&self, b: &Blob, now: u64) -> Result<Option<u64>> {
         let res = self.conn.execute(
             "INSERT INTO blobs (blob_id, grp, sender_id, stored_at, capsule, enc_dek, nonce,
-                                payload, payload_sha256, sender_sig)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                payload, payload_sha256, sender_sig, sender_cert)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 b.blob_id,
                 b.group,
@@ -335,7 +362,8 @@ impl Db {
                 b.nonce.to_vec(),
                 b.payload,
                 b.payload_sha256.to_vec(),
-                b.sender_sig.to_vec()
+                b.sender_sig.to_vec(),
+                serde_json::to_string(&b.sender_cert)?
             ],
         );
         match res {
@@ -403,6 +431,28 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The caller's active memberships with their group and membership certificates.
+    pub fn my_groups(&self, machine: &str) -> Result<Vec<MyGroup>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT g.body, c.body FROM memberships m
+             JOIN group_certs g ON g.grp = m.grp
+             JOIN membership_certs c ON c.grp = m.grp AND c.machine = m.machine
+             WHERE m.machine = ?1 AND m.state = 'active'
+             ORDER BY m.grp",
+        )?;
+        let rows = stmt.query_map([machine], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.map(|r| {
+            let (g, c) = r?;
+            Ok(MyGroup {
+                group_cert: serde_json::from_str(&g)?,
+                membership_cert: serde_json::from_str(&c)?,
+            })
+        })
+        .collect()
+    }
+
     // ---------- leave ----------
 
     /// Immediately deletes the member's kfrag and marks the membership `left`.
@@ -453,12 +503,13 @@ impl Db {
 }
 
 const BLOB_SELECT: &str = "SELECT blob_id, grp, sender_id, capsule, enc_dek, nonce, payload,
-    payload_sha256, sender_sig, seq, stored_at FROM blobs";
+    payload_sha256, sender_sig, seq, stored_at, sender_cert FROM blobs";
 
 fn row_to_blob(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredBlob>> {
     let nonce: Vec<u8> = r.get(5)?;
     let hash: Vec<u8> = r.get(7)?;
     let sig: Vec<u8> = r.get(8)?;
+    let cert: String = r.get(11)?;
     let (blob_id, group, sender_id, capsule, enc_dek, payload, seq, stored_at) = (
         r.get(0)?,
         r.get(1)?,
@@ -480,6 +531,7 @@ fn row_to_blob(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredBlob>> {
                 nonce: nonce.try_into().map_err(|_| anyhow!("bad nonce"))?,
                 payload,
                 payload_sha256: hash.try_into().map_err(|_| anyhow!("bad hash"))?,
+                sender_cert: serde_json::from_str(&cert)?,
                 sender_sig: sig.try_into().map_err(|_| anyhow!("bad sig"))?,
             },
             seq,

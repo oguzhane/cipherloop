@@ -71,6 +71,7 @@ flowchart TB
 | Store blobs | One row per blob in SQLite; the payload is stored inline |
 | Proxy re-encryption | On read: verify the member's kfrag, then `reencrypt(capsule)` gives a cfrag |
 | Revocation | Delete the kfrag (physically) when a member leaves or is removed |
+| Minimal disclosure | Serve each machine only its own groups' certificates (`GET /v1/me`); keep the manifest server-side |
 | Disaster recovery support | `export` writes blobs only (no kfrags) for the offline root |
 
 ---
@@ -164,12 +165,11 @@ but only a correctly signed one is applied.
 |---|---|---|---|---|
 | `GET /v1/health` | none | inline | 200 `ok` | – |
 | `POST /v1/admin/update` | root signature | `admin_update` | 200 `{version}` | 400 invalid package; 409 version ≤ current |
-| `GET /v1/manifest[?version=N]` | machine | `get_manifest` | 200 manifest | 401; 404 unknown version |
-| `POST /v1/blobs` | machine | `put_blob` | 201 `{blob_id, seq}` | 400 bad blob; 401; 403 wrong sender or not a member; 409 duplicate id; 413 too large |
+| `GET /v1/me` | machine | `get_me` | 200 `{machine_id, groups: [{group_cert, membership_cert}]}` (own groups only) | 401 |
+| `POST /v1/blobs` | machine | `put_blob` | 201 `{blob_id, seq}` | 400 bad blob or certificate; 401; 403 wrong sender, mismatched certificate or not a member; 409 duplicate id; 413 too large |
 | `GET /v1/blobs/{id}` | machine | `get_blob` | 200 `{blob, seq, stored_at, cfrag}` | 401; 404 missing, not a member, history-blocked or no kfrag |
 | `GET /v1/groups/{g}/blobs?after=&limit=` | machine | `list_blobs` | 200 `[BlobMeta]` | 401; 404 not a member |
 | `POST /v1/groups/{g}/leave` | machine | `leave` | 204 | 400 mismatched, stale or badly signed request; 401; 404 not an active member |
-| `GET /v1/leaves` | machine | `get_leaves` | 200 `[LeaveRequest]` | 401 |
 
 ### `admin_update`
 1. Parse the body as an `UpdatePackage`.
@@ -180,9 +180,11 @@ but only a correctly signed one is applied.
    package), otherwise 400.
 5. Run `Db::apply_update` (one transaction; see [§9.1](#91-applying-an-update)).
 
-### `get_manifest`
-Returns the latest manifest, or `?version=N`. Agents fetch the intermediate versions to verify
-the chain from the last one they trust.
+### `get_me`
+Returns the caller's **own** active memberships, each as a `GroupCert` plus the caller's
+`MembershipCert`. This is all a machine learns about membership: there's no machine-facing
+endpoint for the full manifest, other groups or member lists. The agent verifies both
+certificates against its pinned root key and checks rollback per group.
 
 ### `put_blob`
 1. Authenticate (the signature covers the body).
@@ -190,9 +192,12 @@ the chain from the last one they trust.
 3. `sender_id` must equal the authenticated machine (otherwise 403).
 4. `valid_blob_id`.
 5. Size: `payload.len() ≤ max_payload` (otherwise 413).
-6. `verify_sender` (payload hash plus Ed25519 signature) and the capsule must parse.
-7. The caller must be an **active** member of `blob.group` (otherwise 403).
-8. Insert; a `UNIQUE(blob_id)` conflict gives 409.
+6. `verify_sender` (payload hash plus Ed25519 signature, which also covers the certificate hash)
+   and the capsule must parse.
+7. `sender_cert` must be root-signed and name `blob.group`, the caller and the caller's key
+   (otherwise 400 or 403).
+8. The caller must be an **active** member of `blob.group` (otherwise 403).
+9. Insert; a `UNIQUE(blob_id)` conflict gives 409.
 
 ### `get_blob`
 1. Authenticate.
@@ -223,10 +228,11 @@ probe which blob ids exist.
 4. Run `Db::leave`: delete the kfrag, set the state to `left`, and store the request, all in one
    transaction.
 
-### `get_leaves`
-Returns every stored leave request, oldest first. An operator carries them to the root, which
-runs `group apply-leaves`. Requests that were already applied come back as `not_a_member` and
-are harmless.
+### Leave export (operator CLI, not HTTP)
+`cipherloop-server leaves --out leaves.json` writes every stored leave request, oldest first. An
+operator carries the file to the root, which runs `group apply-leaves`. Requests that were already
+applied come back as `not_a_member` and are harmless. There's no HTTP endpoint, so machines can't
+learn who left which group.
 
 ---
 
@@ -263,6 +269,7 @@ measured on a running server.
 | `kfrag` | 310 | 416 | Umbral `KeyFrag` |
 | `cfrag` | 381 | 508 | Umbral `CapsuleFrag`, including its proof of correct re-encryption |
 | `payload` | plaintext + 16 | – | AES-256-GCM ciphertext followed by its 16-byte tag |
+| `gversion`, `gversion_from`, `issued_at` | – | – | JSON numbers |
 
 Umbral objects (`capsule`, `kfrag`, `cfrag`) use the `umbral-pre` default MessagePack
 serialization, and those bytes are then base64-encoded. Public keys use the compressed 33-byte
@@ -305,13 +312,16 @@ Enc(tag, f1, f2, …) = len(tag) ‖ tag ‖ len(f1) ‖ f1 ‖ len(f2) ‖ f2 �
 
 | What | Signed or hashed bytes |
 |---|---|
-| Request (`x-cl-sig`) | `Enc("cipherloop/v1/req", METHOD, path_and_query, SHA-256(body), u64 ts, nonce)`. `METHOD` is upper-case; `path_and_query` is exactly as sent, for example `/v1/manifest?version=3` |
-| Blob (`sender_sig`) | `Enc("cipherloop/v1/blob", blob_id, group, sender_id, capsule, enc_dek, nonce, payload_sha256)` |
+| Request (`x-cl-sig`) | `Enc("cipherloop/v1/req", METHOD, path_and_query, SHA-256(body), u64 ts, nonce)`. `METHOD` is upper-case; `path_and_query` is exactly as sent, for example `/v1/groups/ops/blobs?after=3&limit=100` |
+| Blob (`sender_sig`) | `Enc("cipherloop/v1/blob", blob_id, group, sender_id, capsule, enc_dek, nonce, payload_sha256, SHA-256(sender_cert signing bytes))` |
+| Group certificate (`root_sig`) | `Enc("cipherloop/v1/group-cert", group, u64 gversion, gpk, root_umbral_verifying_pk, u64 issued_at)` |
+| Membership certificate (`root_sig`) | `Enc("cipherloop/v1/membership-cert", group, u64 gversion_from, machine_id, ed25519_pk, u64 issued_at)` |
 | Payload AAD | `Enc("cipherloop/v1/payload", blob_id, group, sender_id)` |
 | Leave (`sig`) | `Enc("cipherloop/v1/leave", group, machine_id, u64 ts)` |
 | Enrollment (`sig`) | `Enc("cipherloop/v1/enroll", id, ed25519_pk, umbral_pk)` |
-| Manifest (`root_sig`; `hash` = SHA-256 of these bytes) | `Enc("cipherloop/v1/manifest", u64 version, prev_hash, u64 created_at, root_umbral_verifying_pk, u64 n_machines, {id, ed25519_pk, umbral_pk, bool active}…, u64 n_groups, {name, gpk, bool share_history, u64 n_members, member…}…, kfrag_bundle_hash)` |
+| Manifest (`root_sig`; `hash` = SHA-256 of these bytes) | `Enc("cipherloop/v1/manifest", u64 version, prev_hash, u64 created_at, root_umbral_verifying_pk, u64 n_machines, {id, ed25519_pk, umbral_pk, bool active}…, u64 n_groups, {name, u64 gversion, gpk, bool share_history, u64 n_members, member…}…, kfrag_bundle_hash, cert_bundle_hash)` |
 | `kfrag_bundle_hash` | `SHA-256(Enc("cipherloop/v1/kfrag-bundle", u64 n, {group, machine_id, kfrag}…))` |
+| `cert_bundle_hash` | `SHA-256(Enc("cipherloop/v1/cert-bundle", u64 n, {SHA-256(group cert), root_sig}…, u64 m, {SHA-256(membership cert), root_sig}…))` |
 
 Strings are encoded as their UTF-8 bytes. Byte fields are the raw bytes, not base64.
 
@@ -335,14 +345,23 @@ Request body (also the content of a `.clu` file written by `cipherloop-root expo
       { "id": "m3", "ed25519_pk": "…", "umbral_pk": "…", "status": "active" }
     ],
     "groups": [
-      { "name": "finance", "gpk": "A9g9UZU+ow3YwNVhNp2J…", "share_history": false, "members": ["m2", "m4"] },
-      { "name": "ops",     "gpk": "AoXCu7YhubVYIyC40gp0…", "share_history": true,  "members": ["m1", "m2", "m4"] }
+      { "name": "finance", "gversion": 1, "gpk": "A9g9UZU+ow3YwNVhNp2J…", "share_history": false, "members": ["m2", "m4"] },
+      { "name": "ops",     "gversion": 3, "gpk": "AoXCu7YhubVYIyC40gp0…", "share_history": true,  "members": ["m1", "m2", "m4"] }
     ],
     "kfrag_bundle_hash": "iGhM46BPNbPadCPLtzly…=",
+    "cert_bundle_hash": "Qx2c0b6r1mJd7tYvA3nK…=",
     "root_sig": "4/fQmy4ol0/VnJ4DF/lP…=="
   },
   "kfrags": [
     { "group": "ops", "machine_id": "m4", "kfrag": "lZHEIQMHk5DQ++Ig/DSq…" }
+  ],
+  "group_certs": [
+    { "group": "ops", "gversion": 3, "gpk": "AoXCu7YhubVYIyC40gp0…", "root_umbral_verifying_pk": "A98xlovtViGZFizdPAgt…",
+      "issued_at": 1797379838, "root_sig": "AGMnIJYzdf+rL6C3XQPO…==" }
+  ],
+  "membership_certs": [
+    { "group": "ops", "gversion_from": 3, "machine_id": "m4", "ed25519_pk": "+w4zOz27U3SfjS/v7EhC…=",
+      "issued_at": 1797379838, "root_sig": "KenezuSDAtOCTiz4DUPi…==" }
   ]
 }
 ```
@@ -351,7 +370,9 @@ Request body (also the content of a `.clu` file written by `cipherloop-root expo
 |---|---|
 | `machines` | sorted by `id`; `status` is `"active"` or `"revoked"`. Revoked machines stay listed |
 | `groups` | sorted by `name`; `members` sorted and unique |
-| `kfrags` | sorted by `(group, machine_id)`. It must contain exactly the memberships that are new compared with the previous manifest, and an empty list `[]` when there are none |
+| `kfrags`, `membership_certs` | sorted by `(group, machine_id)`. Each must contain exactly the memberships that are new compared with the previous manifest, and an empty list `[]` when there are none |
+| `group_certs` | sorted by `group`; exactly the groups that are new or whose `gversion` changed |
+| `gversion` | starts at 1; goes up by one when a group's members or `share_history` change |
 
 Response `200`:
 
@@ -359,9 +380,27 @@ Response `200`:
 { "version": 4 }
 ```
 
-#### `GET /v1/manifest[?version=N]`: `Manifest`
+#### `GET /v1/me`: `MeResponse`
 
-The response is the `manifest` object shown above. Without `version`, it's the latest one.
+Only the caller's own active groups. There are no member lists and nothing about other groups:
+
+```json
+{
+  "machine_id": "m4",
+  "groups": [
+    {
+      "group_cert": { "group": "ops", "gversion": 3, "gpk": "AoXCu7YhubVYIyC40gp0…",
+                      "root_umbral_verifying_pk": "A98xlovtViGZFizdPAgt…", "issued_at": 1797379838,
+                      "root_sig": "AGMnIJYzdf+rL6C3XQPO…==" },
+      "membership_cert": { "group": "ops", "gversion_from": 3, "machine_id": "m4",
+                           "ed25519_pk": "+w4zOz27U3SfjS/v7EhC…=", "issued_at": 1797379838,
+                           "root_sig": "KenezuSDAtOCTiz4DUPi…==" }
+    }
+  ]
+}
+```
+
+There's no machine-facing endpoint for the manifest.
 
 #### `POST /v1/blobs`: `Blob`
 
@@ -377,6 +416,9 @@ Request body:
   "nonce": "xqoTKp81300KmnyV",
   "payload": "YQxJqWsttLBgEzCgSzo/…",
   "payload_sha256": "kGQh53rZR6PjloanceW1…=",
+  "sender_cert": { "group": "ops", "gversion_from": 1, "machine_id": "m1",
+                   "ed25519_pk": "jlyjEJcUasEDQpOxYdfE…=", "issued_at": 1797379825,
+                   "root_sig": "…==" },
   "sender_sig": "F+yZ7o7IUu+PcSC/hTrd…=="
 }
 ```
@@ -387,6 +429,7 @@ Request body:
 | `blob_id` must be 32 lowercase hex characters and not used before | 400 / 409 |
 | `payload_sha256 == SHA-256(payload)`, and `sender_sig` must verify | 400 |
 | decoded `payload` must be at most `max_payload` (64 MiB by default) | 413 |
+| `sender_cert` must be root-signed and name the blob's `group`, the caller and the caller's key | 400 / 403 |
 | the caller must be an active member of `group` | 403 |
 
 Response `201`:
@@ -400,14 +443,15 @@ Response `201`:
 ```json
 {
   "blob": { "blob_id": "df43c021…", "group": "ops", "sender_id": "m1", "capsule": "…", "enc_dek": "…",
-            "nonce": "…", "payload": "…", "payload_sha256": "…", "sender_sig": "…" },
+            "nonce": "…", "payload": "…", "payload_sha256": "…", "sender_cert": { … }, "sender_sig": "…" },
   "seq": 1,
   "stored_at": 1797379825,
   "cfrag": "…(508 base64 chars)…"
 }
 ```
 
-- `blob` is byte-for-byte what the sender uploaded.
+- `blob` is byte-for-byte what the sender uploaded, including the sender's certificate, which
+  the reader verifies instead of looking the sender up in a directory.
 - `cfrag` is freshly computed for the caller on every request, from the caller's kfrag. It's
   useless to anyone else.
 
@@ -436,11 +480,6 @@ Request body:
 `machine_id` must equal `x-cl-machine`, and `group` must equal the path segment. `ts` must be
 within ±300 s of the server clock. Response: `204` with no body.
 
-#### `GET /v1/leaves`: `[LeaveRequest]`
-
-A JSON array of the `LeaveRequest` objects above, oldest first. `cipherloop-root group
-apply-leaves` reads this file unchanged.
-
 #### Error response (any endpoint)
 
 ```json
@@ -454,7 +493,7 @@ apply-leaves` reads this file unchanged.
 | `root.pub` | `cipherloop-root init` | 64 hex characters (the Ed25519 root public key) and a newline |
 | `update-vN.clu` | `cipherloop-root export` | `UpdatePackage` JSON (the same as the `admin/update` body) |
 | `enroll-<id>.req` | `cipherloop-agent init` | `{"id", "ed25519_pk", "umbral_pk", "sig"}` (see §6.4 for the signed bytes) |
-| `leaves.json` | `cipherloop-agent leaves` | `[LeaveRequest]` |
+| `leaves.json` | `cipherloop-server leaves` | `[LeaveRequest]`, oldest first |
 | `blobs.clx` | `cipherloop-server export` | `{"exported_at": <unix>, "blobs": [Blob, …]}` |
 
 ### 6.7 Body size
@@ -485,25 +524,31 @@ erDiagram
   groups    { text name PK  blob gpk  int share_history }
   memberships { text grp PK  text machine PK  text state  int access_from_seq }
   kfrags    { text grp PK  text machine PK  blob kfrag }
-  blobs     { int seq PK  text blob_id UK  text grp  text sender_id  int stored_at  blob capsule  blob enc_dek  blob nonce  blob payload  blob payload_sha256  blob sender_sig }
+  blobs     { int seq PK  text blob_id UK  text grp  text sender_id  int stored_at  blob capsule  blob enc_dek  blob nonce  blob payload  blob payload_sha256  blob sender_sig  text sender_cert }
+  group_certs { text grp PK  int gversion  text body }
+  membership_certs { text grp PK  text machine PK  text body }
   leaves    { int id PK  text grp  text machine  text request  int created_at }
   nonces    { text machine PK  text nonce PK  int ts }
   groups ||--o{ memberships : has
   machines ||--o{ memberships : "member of"
   memberships ||--o| kfrags : "active has one"
   groups ||--o{ blobs : contains
+  groups ||--|| group_certs : "latest cert"
+  memberships ||--|| membership_certs : "cert"
   machines ||--o{ blobs : sends
 ```
 
 | Table | Contents | Written by | Read by |
 |---|---|---|---|
-| `manifests` | every applied manifest as JSON, plus its chain hash | `apply_update` | `get_manifest`, `admin_update` (current), `get_blob` (root signer key) |
+| `manifests` | every applied manifest as JSON, plus its chain hash. Never served to machines | `apply_update` | `admin_update` (current), `get_blob` (root signer key) |
 | `machines` | machine id, keys and `active`/`revoked` status (a copy of the manifest) | `apply_update` | `authenticate` |
 | `groups` | group name, `gpk`, `share_history` | `apply_update` | `get_blob`, `list_blobs` |
 | `memberships` | server-side membership state and `access_from_seq` | `apply_update`, `leave` | every authorization check |
 | `kfrags` | one re-encryption key per **active** (group, machine) | `apply_update` (insert/delete), `leave` (delete) | `get_blob` |
+| `group_certs` | the latest root-signed `GroupCert` per group | `apply_update` | `get_me` |
+| `membership_certs` | the root-signed `MembershipCert` per (group, machine). Kept after removal | `apply_update` | `get_me` |
 | `blobs` | encrypted blobs (see below) | `put_blob` | `get_blob`, `list_blobs`, `export` |
-| `leaves` | signed leave requests | `leave` | `get_leaves` |
+| `leaves` | signed leave requests | `leave` | `cipherloop-server leaves` (operator CLI) |
 | `nonces` | recently used request nonces | `authenticate` | `authenticate` |
 
 ### The `blobs` table
@@ -517,6 +562,7 @@ erDiagram
 | `capsule`, `enc_dek` | Umbral key wrapper for the per-blob DEK |
 | `nonce`, `payload` | AES-256-GCM nonce and ciphertext |
 | `payload_sha256`, `sender_sig` | integrity and the sender's Ed25519 signature |
+| `sender_cert` | the sender's root-signed `MembershipCert` (JSON), returned with the blob so readers can verify the sender |
 
 The index `blobs_by_group (grp, seq)` serves listing and the history filter. Blob rows are
 **never updated**: removing a member touches only `memberships` and `kfrags`.
@@ -566,6 +612,7 @@ sequenceDiagram
   H->>DB: BEGIN
   DB->>DB: insert manifest
   DB->>DB: upsert machines (status) and groups (share_history)
+  DB->>DB: replace group certs, insert membership certs
   loop each membership in the manifest
     alt kfrag in bundle
       DB->>DB: store kfrag, state = active, access_from_seq = next seq (or keep if already active)
@@ -621,7 +668,7 @@ M5 verifies it before using it.
 ### 9.4 Leave
 
 `POST /v1/groups/{g}/leave` deletes the kfrag at once, so the leaver is denied immediately. The
-signed request is kept for the root (`GET /v1/leaves`). The root later publishes a manifest
+signed request is kept for the root (`cipherloop-server leaves`). The root later publishes a manifest
 without the member, which moves the state from `left` to `removed`.
 
 ### 9.5 Remove or revoke
@@ -662,6 +709,7 @@ cipherloop-server serve  --bind <addr>     (env CIPHERLOOP_BIND, default 127.0.0
                          --root-pub <file> (env CIPHERLOOP_ROOT_PUB, hex Ed25519 root public key)
                          --max-payload-mib <n> (default 64)
 cipherloop-server export --db <path> [--group g] [--since unix_ts] [--ids id...] --out <file>
+cipherloop-server leaves --db <path> --out <file>     (member-signed leave requests for the root)
 ```
 
 - **`root.pub`** is the file written by `cipherloop-root init`. Pinning it is the server's only
@@ -686,7 +734,9 @@ cipherloop-server export --db <path> [--group g] [--since unix_ts] [--ids id...]
 | Captured request replayed | Rejected by the nonce table; expired timestamps are rejected by the skew check |
 | Client uploads a blob claiming another sender | 403 (`sender_id` must equal the caller), and the signature check fails anyway |
 | Server returns tampered data | Detected by the client: sender signature, AAD and cfrag proofs |
-| Server serves a stale manifest | Detected by the agent's rollback check |
+| Server injects a blob signed by a non-member | Rejected by the reader: the root-signed sender certificate must be for the blob's group |
+| Server serves an older group certificate | Detected by the agent's per-group rollback check |
+| A machine tries to learn other groups or members | Nothing to fetch: `/v1/me` returns only its own groups, and there's no manifest or leaves endpoint |
 
 **What the server must be trusted for:**
 - Actually deleting kfrags. A dishonest server that kept a removed member's kfrag could still
@@ -713,7 +763,7 @@ what.
 | Plain HTTP | TLS is left to a standard proxy | built-in TLS if no proxy is available |
 | Single proxy (threshold 1 of 1) | simplest Umbral setup | to remove trust in one server: M-of-N threshold proxies |
 | Synchronous DB calls inside async handlers | short queries; the CPU-heavy re-encryption runs outside the lock | heavy load: `spawn_blocking` or a dedicated DB thread |
-| `GET /v1/leaves` open to any authenticated machine | leave requests are signed and harmless to read | restrict to an admin role if desired |
+| Readers prove a sender **was** a member, not that it still was when sending | the root is offline and the server is untrusted for time; the server enforces send-time membership | if needed: short-lived membership certificates |
 | Nonce pruning on every request | no background task needed | high request rates: periodic pruning |
 
 ---
@@ -725,11 +775,12 @@ Server behaviour is exercised end to end in `crates/cipherloop-agent/tests/e2e.r
 
 | Scenario | Verifies |
 |---|---|
-| Cross-member reads; non-member get and put | membership enforcement; 404 for non-members; 403 for a forged put |
+| Cross-member reads; non-member get and put | membership enforcement; 404 for non-members; 403 for a forged put that reuses a certificate from another group |
+| Minimal disclosure | `/v1/me` lists only the caller's groups and leaks no other group or member; `/v1/manifest` and `/v1/leaves` return 404; a removed member gets an empty group list |
 | Remove m3 from billing | 404 for m3; the kfrag bytes are on disk before removal and **gone after** (`secure_delete` + checkpoint); stolen database plus m3's key decrypts nothing, while the same attack with a member's key works |
 | m6 joins ops (history on), m7 joins billing (history off) | the `access_from_seq` rule for both get and list |
 | m5 leaves ops | immediate denial; `left` survives an unrelated manifest; root `apply-leaves`, then `removed` |
 | Revoke m4 | 401 on every request; its blobs stay readable by others |
-| Stale or tampered packages | 409 for a stale version; 400 for a tampered manifest |
+| Stale or tampered packages | 409 for a stale version; 400 for a tampered manifest; a server holding only older packages is rejected by agents (per-group rollback) |
 | `request_authentication` test | skew rejection, nonce replay rejection, missing headers, unknown machine |
 | Export | `export_blobs` feeds root recovery; recovery from a raw database copy |

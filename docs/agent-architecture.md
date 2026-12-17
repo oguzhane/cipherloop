@@ -7,9 +7,11 @@ decryption locally.
 **What the agent does:**
 - Encrypts data for a group before anything leaves the machine.
 - Decrypts blobs using the server's re-encryption output (cfrag) and its own key.
-- Never trusts the server for authenticity: manifests, senders and cfrags are all verified
-  locally.
-- Detects manifest rollback and forks by remembering the last manifest it verified.
+- Never trusts the server for authenticity: group certificates, sender certificates, senders'
+  signatures and cfrags are all verified locally.
+- Learns only about its **own** groups. It never receives the manifest, other groups or member
+  lists (minimal disclosure).
+- Detects rollback and forks **per group** by remembering the highest group version it verified.
 - Sends Ed25519-signed requests, so the server knows which machine is calling.
 
 It's both a **library** (`Agent`, used by the end-to-end tests and embeddable in other Rust
@@ -27,7 +29,7 @@ of every request.
 4. [Local state and files](#4-local-state-and-files)
 5. [The `Agent` type](#5-the-agent-type)
 6. [Transport: signed requests and errors](#6-transport-signed-requests-and-errors)
-7. [Manifest verification and rollback protection](#7-manifest-verification-and-rollback-protection)
+7. [Group certificates and rollback protection](#7-group-certificates-and-rollback-protection)
 8. [Operations](#8-operations)
 9. [CLI](#9-cli)
 10. [Security properties](#10-security-properties)
@@ -44,12 +46,12 @@ flowchart TB
     CLI["cipherloop-agent CLI<br/>(main.rs)"]
     Lib["Agent library<br/>(lib.rs)"]
     Keys[("keys.json<br/>Identity seeds<br/>0600, optional passphrase")]
-    State[("state.json<br/>server URL, pinned root key,<br/>last verified manifest")]
+    State[("state.json<br/>server URL, pinned root key,<br/>highest gversion per group")]
     CLI --> Lib
     Lib --> Keys
     Lib --> State
   end
-  Core["cipherloop-core<br/>Blob, Manifest, request signing,<br/>Umbral, AES-GCM, Ed25519"]
+  Core["cipherloop-core<br/>Blob, certificates, request signing,<br/>Umbral, AES-GCM, Ed25519"]
   Lib --> Core
   Lib -->|"signed HTTP (reqwest)"| Server["cipherloop-server"]
   Root["Air-gapped root"] -.->|"root.pub (pinned at init)"| CLI
@@ -60,9 +62,9 @@ flowchart TB
 |---|---|
 | Hold the machine's identity | `Identity`: Ed25519 seed + Umbral seed, generated locally and never exported |
 | Join the system | write a self-signed `EnrollRequest` and show its fingerprint |
-| Know the current membership | `Agent::manifest()`: fetch, verify the chain from the last trusted version, persist |
-| Encrypt | `Agent::put()`: `Blob::seal` with the group's public key, then upload |
-| Decrypt | `Agent::get()`: download blob + cfrag, verify the sender and cfrag, `open_reencrypted` |
+| Know its own groups | `Agent::groups()`: fetch `GET /v1/me`, verify every certificate, check rollback per group, persist |
+| Encrypt | `Agent::put()`: `Blob::seal` with its membership certificate and the group's public key, then upload |
+| Decrypt | `Agent::get()`: download blob + cfrag, verify the sender's certificate and signature and the cfrag, `open_reencrypted` |
 | Leave a group | `Agent::leave()`: send a signed `LeaveRequest` |
 | Ship root packages | `upload_update()`: deliver a root `UpdatePackage` to the server |
 
@@ -72,7 +74,7 @@ flowchart TB
 
 | File | Contents |
 |---|---|
-| `src/lib.rs` | `Identity`, `LocalState`, `HttpError`, `http_status`, `Opened`, `Agent`, `upload_update`, `write_private`, `parse_root_pub` |
+| `src/lib.rs` | `Identity`, `LocalState`, `SeenGroup`, `HttpError`, `http_status`, `Opened`, `Agent`, `upload_update`, `write_private`, `parse_root_pub` |
 | `src/main.rs` | the `cipherloop-agent` CLI (clap) built on the library |
 | `tests/e2e.rs` | end-to-end tests: in-process server, root library, several agents |
 
@@ -122,7 +124,7 @@ The agent's home directory defaults to `~/.cipherloop`; override it with `--home
 | File | Contents | Protection |
 |---|---|---|
 | `keys.json` | the `Identity` (id + two seeds) as JSON, or a `SealedFile` containing it | mode `0600`; if `CIPHERLOOP_AGENT_PASSPHRASE` is set at `init`, sealed with Argon2id (64 MiB, t=3) + AES-256-GCM |
-| `state.json` | `LocalState { server, root_pk, last_manifest }` | mode `0600`; no secrets, but its integrity matters (it holds the rollback anchor) |
+| `state.json` | `LocalState { server, root_pk, groups: {group: {gversion, cert_hash}} }` | mode `0600`; no secrets, but its integrity matters (it holds the rollback anchors) |
 | `enroll-<id>.req` | the enrollment request (public keys + self-signature) | public; written to the current directory or `--out` |
 
 - **Atomic writes:** every write goes through `write_private`, which writes a `.tmp` file with
@@ -141,7 +143,7 @@ Agent {
   server: String,                 // base URL, trailing '/' removed
   root_pk: [u8; 32],              // pinned Ed25519 root public key
   home: Option<PathBuf>,          // None = in-memory agent (nothing persisted)
-  last: Mutex<Option<Manifest>>,  // last verified manifest (rollback anchor)
+  seen: Mutex<BTreeMap<String, SeenGroup>>,  // highest gversion + cert hash per group (rollback anchors)
   http: reqwest::Client,
 }
 ```
@@ -154,8 +156,8 @@ Agent {
 
 **Public methods:**
 - `identity()`, `id()`
-- `manifest()`, `put(group, data)`, `get(blob_id)`, `list(group, after, limit)`
-- `leave(group)`, `leaves()`
+- `groups()`, `put(group, data)`, `get(blob_id)`, `list(group, after, limit)`
+- `leave(group)`
 
 All network methods are `async`.
 
@@ -189,43 +191,49 @@ sequenceDiagram
 
 ---
 
-## 7. Manifest verification and rollback protection
+## 7. Group certificates and rollback protection
 
-The manifest tells the agent each group's public key, the members, every machine's public keys
-and the root signer key used to verify cfrags. The agent never uses a manifest it hasn't
-verified.
+The agent never sees the manifest. It asks the server for **its own** groups only, and verifies
+what comes back against the root key it pinned at `init`:
+
+```text
+GET /v1/me → { machine_id, groups: [ { group_cert, membership_cert } ] }
+GroupCert      { group, gversion, gpk, root_umbral_verifying_pk, issued_at, root_sig }
+MembershipCert { group, gversion_from, machine_id, ed25519_pk, issued_at, root_sig }
+```
 
 ```mermaid
 flowchart TD
-  F["GET /v1/manifest → latest"] --> Q{"last verified (L) exists?"}
-  Q -->|no| G["start = 1 (verify from genesis)"]
-  Q -->|yes| V{"latest.version vs L.version"}
-  V -->|"&lt; L"| RB["Error::Rollback"]
-  V -->|"= L"| EQ{"same hash?"}
-  EQ -->|no| FK["error: fork detected"]
-  EQ -->|yes| OK1["use it"]
-  V -->|"&gt; L"| N["start = L.version + 1"]
-  G --> FETCH
-  N --> FETCH["GET /v1/manifest?version=v for v in start..latest"]
-  FETCH --> VC["verify_chain(root_pk, L, chain)"]
-  VC -->|fail| E["error: manifest verification failed"]
-  VC -->|ok| SAVE["last = latest; write state.json"]
+  F["GET /v1/me"] --> M{"machine_id == me?"}
+  M -->|no| X["error"]
+  M --> L["for each group"]
+  L --> C1{"GroupCert root-signed?"}
+  C1 -->|no| X
+  C1 --> C2{"MembershipCert root-signed,<br/>same group, my id, my key,<br/>gversion_from ≤ gversion?"}
+  C2 -->|no| X
+  C2 --> R{"compare with seen[group]"}
+  R -->|"gversion &lt; seen"| RB["Error::Rollback"]
+  R -->|"same gversion, different hash"| FK["error: fork detected"]
+  R -->|"newer or equal"| OK["seen[group] = (gversion, hash)"]
+  OK --> SAVE["write state.json if changed"]
 ```
 
 | Check | Prevents |
 |---|---|
-| Root signature on each link (pinned `root_pk`) | the server inventing members or keys |
-| `prev_hash` chain and `version + 1` | inserting, reordering or dropping versions |
-| Structural rules (`validate`) and succession rules (machine keys never change, revoked stays revoked, `gpk` never changes) | key substitution and resurrecting revoked machines |
-| Version older than the anchor → `Rollback` | hiding a recent removal or key change by serving an older manifest |
-| Same version, different hash → fork error | the server showing different histories to different machines |
+| Root signature on both certificates (pinned `root_pk`) | the server inventing groups, keys or memberships |
+| Membership certificate names this machine and its own signing key | the server handing out another machine's certificate |
+| `gversion` not lower than the highest seen | hiding a recent change (for example a removal) by serving an older group version |
+| Same `gversion`, different certificate hash → fork error | the server showing different views of a group to different machines |
 
-**First run:** with no anchor, the agent verifies the full chain from genesis (v1). That's safe
-because `root_pk` was pinned at `init` from the root's `root.pub`.
+**What the agent learns:** for each of its groups, the name, `gpk`, version and root signer key.
+It learns nothing about other groups or other members. Other machines appear only as senders of
+blobs it reads (see [§8.2](#82-get-download-verify-decrypt)).
 
-**Persistence:** the new head is written to `state.json` only after successful verification.
-`put` and `get` call `manifest()` first, so every operation runs against a freshly verified
-membership view.
+**Removal:** after a removal, `/v1/me` simply no longer lists that group. The agent keeps the
+group's anchor in `state.json`, so a later rollback to an older version would still be detected.
+
+**Persistence:** anchors are written to `state.json` only after successful verification. `put`
+and `get` call `groups()` first, so every operation runs against a freshly verified view.
 
 ---
 
@@ -239,11 +247,11 @@ sequenceDiagram
   participant A as Agent
   participant S as Server
   App->>A: put(group, data)
-  A->>S: manifest() (verified)
-  A->>A: group exists? self is member?
-  A->>A: gpk = umbral_pk_from(group.gpk)
-  A->>A: Blob::seal(id, ed_sk, group, gpk, data)
-  Note over A: random blob_id, random DEK,<br/>capsule + enc_dek = umbral.encrypt(gpk, DEK),<br/>payload = AES-GCM(DEK, data, AAD), sign
+  A->>S: groups() → GET /v1/me (verified)
+  A->>A: my GroupCert + MembershipCert for group (else: not a member)
+  A->>A: gpk = umbral_pk_from(group_cert.gpk)
+  A->>A: Blob::seal(membership_cert, ed_sk, gpk, data)
+  Note over A: random blob_id, random DEK,<br/>capsule + enc_dek = umbral.encrypt(gpk, DEK),<br/>payload = AES-GCM(DEK, data, AAD),<br/>attach sender_cert, sign
   A->>S: POST /v1/blobs (signed)
   S-->>A: 201 {blob_id, seq}
   A-->>App: blob_id
@@ -254,6 +262,8 @@ sequenceDiagram
 - **Fresh keys per blob:** each call creates a new DEK and capsule. The DEK lives in a
   `Zeroizing` buffer and never leaves the machine in the clear.
 - **No member keys needed:** the sender uses only `gpk`.
+- **Proof of membership travels with the blob:** the sender attaches its root-signed membership
+  certificate, which the signature also covers.
 
 ### 8.2 Get (download, verify, decrypt)
 
@@ -263,12 +273,12 @@ sequenceDiagram
   participant A as Agent
   participant S as Server
   App->>A: get(blob_id)
-  A->>S: manifest() (verified)
   A->>S: GET /v1/blobs/{id} (signed)
   S-->>A: {blob, seq, stored_at, cfrag}
   A->>A: blob.blob_id == requested id
-  A->>A: sender known in manifest → verify_sender (hash + Ed25519)
-  A->>A: gpk of blob.group, root signer key from manifest
+  A->>S: groups() → my GroupCert for blob.group (verified)
+  A->>A: verify_sender_cert: sender cert root-signed, same group and sender,<br/>gversion_from ≤ my gversion, sender_sig valid
+  A->>A: gpk and root signer key from my GroupCert
   A->>A: open_reencrypted(umbral_sk, gpk, signer_vk, cfrag)
   Note over A: verify cfrag (capsule, signer, gpk, own pk)<br/>DEK = decrypt_reencrypted<br/>data = AES-GCM open with AAD
   A-->>App: Opened {blob_id, group, sender_id, seq, stored_at, data}
@@ -277,12 +287,14 @@ sequenceDiagram
 | Verification | Detects |
 |---|---|
 | `blob_id` matches the request | the server substituting another blob |
-| sender listed in the verified manifest + `verify_sender` | forged blobs; a tampered capsule, enc_dek, nonce or payload |
+| sender certificate (root-signed, for this group and sender) + `sender_sig` under the certified key | forged blobs; blobs signed by a machine that was never in the group; a tampered capsule, enc_dek, nonce, payload or certificate |
 | cfrag verification against the capsule, root signer, `gpk` and own public key | forged cfrags, or ones made for another member, capsule or group |
 | AES-GCM with AAD `blob_id‖group‖sender_id` | a payload moved to another blob, group or sender |
 
-The sender only needs to be **listed** in the manifest, so blobs from machines that were later
-revoked stay readable. Revoked entries are kept as tombstones with their keys.
+The reader needs **no directory**: the blob itself carries the sender's certificate. Blobs from
+machines that were later removed or revoked stay readable, because their certificates remain
+valid proof that they **were** members. That the sender was still a member at the moment of
+sending is enforced by the server on upload.
 
 `Opened.data` is a `Zeroizing<Vec<u8>>`, so the plaintext is wiped when the caller drops it.
 
@@ -298,11 +310,12 @@ Page through results by passing the last `seq` as `after`.
 `/v1/groups/{g}/leave`. The server deletes this machine's kfrag immediately, so the machine can no
 longer read that group. The same signed request is later carried to the root.
 
-### 8.5 Collect leave requests
+### 8.5 Collecting leave requests
 
-`leaves()` fetches `GET /v1/leaves`. The CLI writes them to a file for the root's
-`group apply-leaves`. The requests are signed by the leaving machines, so whoever carries them
-can't forge or alter them.
+This isn't an agent operation. Leave requests carry group and machine names, so machines can't
+download them. The operator exports them on the server host with
+`cipherloop-server leaves --out leaves.json` for the root's `group apply-leaves`. The requests
+are signed by the leaving machines, so whoever carries them can't forge or alter them.
 
 ---
 
@@ -321,8 +334,7 @@ cipherloop-agent [--home DIR] <command>        (env CIPHERLOOP_HOME, default ~/.
 | `get BLOB_ID [-o FILE]` | yes | download and decrypt to a file (mode 0600) or stdout |
 | `ls --group G [--after N] [--limit N]` | yes | list visible blobs: `seq  blob_id  sender  stored_at  size` |
 | `leave G` | yes | leave a group (effective immediately) |
-| `leaves --out FILE` | yes | export pending leave requests for the root |
-| `manifest` | yes | verify and print the current manifest's version and groups |
+| `groups` | yes | verify and print this machine's groups: `group  gversion  member_since` |
 | `upload PKG --server URL` | no | upload a root update package (admin) |
 
 | Environment variable | Meaning |
@@ -335,7 +347,7 @@ cipherloop-agent [--home DIR] <command>        (env CIPHERLOOP_HOME, default ~/.
 ```sh
 cipherloop-agent init --id m1 --server https://server.example --root-pub root.pub
 # carry enroll-m1.req to the root, which enrolls m1 and adds it to groups
-cipherloop-agent manifest
+cipherloop-agent groups
 id=$(cipherloop-agent put --group ops report.pdf)
 cipherloop-agent get "$id" -o report.pdf
 ```
@@ -347,10 +359,12 @@ cipherloop-agent get "$id" -o report.pdf
 | Threat | Outcome |
 |---|---|
 | Server reads stored data | Encryption happens on the machine; the server sees only capsules and ciphertext |
-| Server forges a member, group key or machine key | Rejected: manifests must chain to the pinned root key |
-| Server serves an older manifest (to hide a removal) | `Error::Rollback` |
-| Server shows a different history (fork) | Same-version hash mismatch is detected |
-| Server substitutes or tampers with a blob | `blob_id` check, sender signature, AAD |
+| Server forges a group, group key or membership | Rejected: certificates must be signed by the pinned root key |
+| Server serves an older group version (to hide a change) | `Error::Rollback` |
+| Server shows different views of a group (fork) | Same-version hash mismatch is detected |
+| Server substitutes or tampers with a blob | `blob_id` check, sender certificate and signature, AAD |
+| Server injects a blob signed by a non-member | Rejected: the sender's certificate must be for the blob's group |
+| Curious member | Learns only its own groups, plus the ids and signing keys of senders in those groups |
 | Server returns a forged or misdirected cfrag | cfrag verification fails |
 | Network attacker replays a request | Rejected by the server (nonce + timestamp) |
 | Disk theft of the machine | Exposes the identity, unless `keys.json` is passphrase-sealed. The root should then revoke the machine |
@@ -368,9 +382,9 @@ cipherloop-agent get "$id" -o report.pdf
 | Choice | Why | When to revisit |
 |---|---|---|
 | Whole payload held in memory | simple; matches the server's inline storage | large files: chunked or streaming encryption |
-| A manifest round trip before every `put`/`get` | always uses the latest verified membership | high request rates: cache with a freshness window |
+| A `/v1/me` round trip before every `put`/`get` | always uses the latest verified group view | high request rates: cache with a freshness window |
 | Keys stored as plain files (optionally sealed) | portable, no platform dependencies | stronger protection: TPM, Secure Enclave or OS keychain |
-| `get` checks the sender is in the manifest, not that it was a group member when it sent | the server enforces membership on put; tombstones keep old senders verifiable | if the server must not be trusted for this: record membership history in the manifest |
+| `get` proves the sender **was** a group member, not that it still was when sending | the root is offline and the server is untrusted for time; the server enforces send-time membership | if needed: short-lived membership certificates |
 | `state.json` is an unsigned local file | it holds only public data | if local tampering is in scope: protect it with the OS or hardware |
 | Clocks must be within ±300 s of the server | required by request authentication | run NTP on machines |
 
@@ -384,10 +398,11 @@ cipherloop-agent get "$id" -o report.pdf
 | Scenario | Agent behaviour verified |
 |---|---|
 | Cross-member reads | `put` then `get` across members; the sender reads its own blob |
-| Non-member put | refused locally by the agent (and by the server for a forged request) |
-| Removal | `get` returns 404 (`http_status`); `put` fails |
+| Non-member put | refused locally by the agent (and by the server for a forged request that reuses a certificate from another group) |
+| Minimal disclosure | `groups()` returns only the machine's own groups; `/v1/me` leaks no other group or member; there's no manifest or leaves endpoint |
+| Removal | `get` returns 404 (`http_status`); `put` fails; `groups()` no longer lists the group |
 | History on vs off | `get` and `list` respect `share_history` for newcomers |
-| Leave | `leave` takes effect immediately; `leaves` exports the request for the root |
+| Leave | `leave` takes effect immediately; the server's `leaves` export carries the request to the root |
 | Revocation | a revoked machine's requests return 401 |
-| Rollback | an agent that saw a newer manifest rejects a server holding only older ones, using its persisted `state.json` |
+| Rollback | an agent that saw a newer group version rejects a server holding only older ones, using its persisted `state.json` |
 | Request authentication | stale timestamp, replayed nonce, missing headers, unknown machine |

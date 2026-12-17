@@ -1,100 +1,123 @@
 # cipherloop
 
-End-to-end encrypted key management and distribution for groups of machines.
+**End-to-end encrypted data sharing for groups of machines, with membership controlled by an
+air-gapped root and a server that never holds a secret key.**
 
-- An **air-gapped root** decides which machines belong to which groups.
-- A machine encrypts a blob for one of its groups, and **any member** can decrypt it.
-- The **server** stores blobs and re-encrypts them per member with
-  [Umbral proxy re-encryption](https://github.com/nucypher/umbral-doc). It never holds a secret key.
+A machine encrypts data for a group, and any current member of that group can decrypt it. When a
+member leaves or is removed, it immediately loses access to everything in the group, including
+data stored before it left, and nothing has to be re-encrypted. If everything else is lost, the
+offline root can still recover every blob.
 
-**Properties**
-- **Removing or leaving** deletes the member's re-encryption key on the server, so the member can
-  no longer decrypt anything, including older blobs. No re-encryption of stored data is needed.
-- **Every blob** has its own data key.
-- **Members hold no group secret.**
-- **Disaster recovery:** the root can decrypt any blob offline with the group secret.
+## How it works
 
-See [`docs/spec.md`](docs/spec.md) for the protocol, formats and security model,
-[`docs/core-architecture.md`](docs/core-architecture.md) for a detailed walk through the core crate
-and a glossary of terms, [`docs/server-architecture.md`](docs/server-architecture.md) for the
-server's internals, and [`docs/agent-architecture.md`](docs/agent-architecture.md) for the machine
-agent.
+```mermaid
+flowchart LR
+  Root["Air-gapped root<br/>group secret keys"] -->|"signed manifest + per-member kfrags (USB)"| Server
+  M1["Machine m1"] -->|"encrypt with the group public key"| Server["Server<br/>ciphertext + kfrags only"]
+  Server -->|"re-encrypt for m2 (cfrag)"| M2["Machine m2<br/>decrypts with its own key"]
+```
 
-## Layout
+1. **Root.** Defines groups and members in a signed, hash-chained **manifest**, which only the
+   server receives. Each group has a key pair; the secret half never leaves the root. For every
+   member, the root issues a **kfrag**, a re-encryption key that lets the server convert that
+   group's data for that one machine, plus a **membership certificate**.
+2. **Sender.** Fetches root-signed certificates for **its own** groups only. It encrypts each blob
+   with a fresh random key, locks that key to the **group public key** using
+   [Umbral proxy re-encryption](https://github.com/nucypher/umbral-doc), attaches its membership
+   certificate, signs the blob and uploads it.
+3. **Server.** When a member asks for a blob, converts the blob's capsule with that member's
+   kfrag into a **cfrag**. The server can't decrypt anything itself.
+4. **Reader.** Verifies its group certificate, the sender's membership certificate and
+   signature, and the cfrag, then decrypts with its own key. It needs no directory of other
+   machines.
+5. **Removal.** The server deletes the member's kfrag. Stored blobs stay untouched, and the
+   removed machine can no longer decrypt any of them.
 
-| Crate | Binary | Role |
-|---|---|---|
-| `cipherloop-core` | – | types, canonical encoding, crypto wrappers, verification |
-| `cipherloop-root` | `cipherloop-root` | offline root CLI: enroll, groups, export, recover |
-| `cipherloop-server` | `cipherloop-server` | HTTP API (axum + SQLite) and blob export |
-| `cipherloop-agent` | `cipherloop-agent` | machine CLI: put, get, ls, leave |
+## Guarantees
 
-## Build and test
+| | |
+|---|---|
+| Server never sees a secret key | It stores public keys, kfrags, capsules and ciphertext only |
+| Any member can decrypt any group blob | The sender only needs the group public key |
+| One key per blob | A leaked data key exposes a single blob |
+| No group secret on members | Members hold only their own keys |
+| Minimal disclosure | A machine sees only its own groups; never other groups, member lists or the full manifest |
+| Clean removal and leave | The kfrag is deleted; old blobs become unreadable for that machine; nothing is re-encrypted |
+| Per-group history control | Newcomers can read older blobs only if the group allows it |
+| Tamper and rollback detection | Signed blobs with root-signed sender certificates, root-signed group certificates with per-group rollback checks, verified cfrags |
+| Disaster recovery | The root decrypts any blob offline, with no server or member needed |
+
+**What you trust the server for:** deleting kfrags, enforcing membership, and staying available.
+See the [security model](docs/spec.md#7-security-model) for the full list.
+
+## Components
+
+| Crate | Binary | Runs on | Role |
+|---|---|---|---|
+| `cipherloop-core` | – | – | shared types, canonical encoding, crypto, verification |
+| `cipherloop-root` | `cipherloop-root` | air-gapped host | enroll machines, manage groups, sign updates, recover blobs |
+| `cipherloop-server` | `cipherloop-server` | server host | HTTP API (axum + SQLite), proxy re-encryption, blob export |
+| `cipherloop-agent` | `cipherloop-agent` | each machine | keys, put / get / ls / leave, manifest verification |
+
+## Build
 
 ```sh
 cargo build --release
 cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-## Walkthrough
+## Quickstart
 
 ```sh
-# --- air-gapped root ---
-cipherloop-root init                       # asks for a passphrase, writes root.clr + root.pub
-cipherloop-root export --out v1.clu        # genesis manifest
+# air-gapped root
+cipherloop-root init                               # creates root.clr (encrypted) + root.pub
+cipherloop-root export --out v1.clu                # genesis manifest
 
-# --- server host ---
+# server host
 cipherloop-server serve --root-pub root.pub --db cipherloop.db --bind 127.0.0.1:8443
 cipherloop-agent upload v1.clu --server http://127.0.0.1:8443
 
-# --- each machine ---
+# each machine: generate keys, carry enroll-<id>.req to the root (USB)
 cipherloop-agent init --id m1 --server https://server.example --root-pub root.pub
-#   → writes enroll-m1.req and prints a fingerprint; carry the file to the root (USB)
 
-# --- root ---
-cipherloop-root machine enroll enroll-m1.req   # confirm the fingerprint matches
+# root: enroll (compare fingerprints), create a group, publish
+cipherloop-root machine enroll enroll-m1.req
 cipherloop-root group create ops --share-history
 cipherloop-root group add ops m1 m2
-cipherloop-root export --out v2.clu            # carry to the server host, then:
-cipherloop-agent upload v2.clu --server https://server.example
+cipherloop-root export --out v2.clu                # then: cipherloop-agent upload v2.clu --server …
 
-# --- machines ---
+# machines
 id=$(cipherloop-agent put --group ops report.pdf)
-cipherloop-agent get "$id" -o report.pdf       # on any member of ops
-cipherloop-agent ls --group ops
+cipherloop-agent get "$id" -o report.pdf           # on any member of ops
 ```
 
-**Removing a member**
+## Lifecycle
 
-```sh
-cipherloop-root group remove ops m2            # or: cipherloop-root machine revoke m2
-cipherloop-root export --out v3.clu            # upload it; m2's kfrag is deleted immediately
-```
+| Task | Commands |
+|---|---|
+| Remove a member | `cipherloop-root group remove ops m2`, then `export` and upload |
+| Revoke a machine everywhere | `cipherloop-root machine revoke m2`, then `export` and upload |
+| Leave a group (by the member) | `cipherloop-agent leave ops` (immediate). Later, on the server host: `cipherloop-server leaves --out leaves.json`, then `cipherloop-root group apply-leaves leaves.json`, then `export` |
+| Change history sharing | `cipherloop-root group set-history ops on\|off`, then `export` and upload |
+| Disaster recovery | `cipherloop-server export --out blobs.clx`, then `cipherloop-root recover --in blobs.clx --out recovered/` (or `recover --db <copy of server db>`) |
 
-**A member leaving on its own**
+## Operating notes
 
-```sh
-cipherloop-agent leave ops                     # effective immediately on the server
-cipherloop-agent leaves --out leaves.json      # any machine; carry to the root
-cipherloop-root group apply-leaves leaves.json && cipherloop-root export --out v4.clu
-```
-
-**Disaster recovery**
-
-```sh
-cipherloop-server export --db cipherloop.db --out blobs.clx   # ciphertext only, no keys
-cipherloop-root recover --in blobs.clx --out recovered/        # on the air-gapped root
-cipherloop-root recover --db copy-of-cipherloop.db --group ops --out recovered/
-```
-
-## Operational notes
-
-- **TLS:** the server speaks plain HTTP; terminate TLS in front of it.
-- **Root state:** keep `root.clr` air-gapped, and keep at least two encrypted offline backups.
-  Losing it makes recovery impossible, and stealing it (plus the passphrase) exposes every group.
+- **TLS:** the server speaks plain HTTP. Put a TLS-terminating proxy in front of it.
+- **Root state:** `root.clr` holds every group secret. Keep it air-gapped, with at least two
+  encrypted offline backups. Losing it makes recovery impossible.
 - **Machine keys:** set `CIPHERLOOP_AGENT_PASSPHRASE` at `init` to encrypt them at rest.
-- **Server backups:** a backup taken before a removal still holds the removed member's kfrag.
+- **Server backups:** a backup taken before a removal still contains that member's kfrag.
   Encrypt server backups and expire them.
-- **Review:** this is a reference implementation; get an independent cryptographic review
-  before production use.
+- **Clocks:** machines must be within ±5 minutes of the server (request signatures).
+- **Status:** this is a reference implementation. Get an independent cryptographic review before
+  production use.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [`docs/spec.md`](docs/spec.md) | protocol, data formats, flows, security model |
+| [`docs/core-architecture.md`](docs/core-architecture.md) | core crate design, every cryptographic term, glossary |
+| [`docs/server-architecture.md`](docs/server-architecture.md) | server internals, storage, wire format |
+| [`docs/agent-architecture.md`](docs/agent-architecture.md) | machine agent: keys, verification, operations, CLI |

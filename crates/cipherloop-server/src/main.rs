@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
-use cipherloop_server::{AppState, Config, Db, export_blobs, router};
+use cipherloop_server::{AppState, Config, Db, export_blobs, export_leaves, router};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -42,6 +42,13 @@ enum Cmd {
         since: u64,
         #[arg(long, num_args = 1..)]
         ids: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Export pending member-signed leave requests for `cipherloop-root group apply-leaves`.
+    Leaves {
+        #[arg(long, env = "CIPHERLOOP_DB", default_value = "cipherloop.db")]
+        db: PathBuf,
         #[arg(long)]
         out: PathBuf,
     },
@@ -91,6 +98,15 @@ async fn main() -> Result<()> {
             println!(
                 "exported {} blob(s) to {}",
                 export.blobs.len(),
+                out.display()
+            );
+        }
+        Cmd::Leaves { db, out } => {
+            let leaves = export_leaves(&db)?;
+            std::fs::write(&out, serde_json::to_vec_pretty(&leaves)?)?;
+            println!(
+                "exported {} leave request(s) to {}",
+                leaves.len(),
                 out.display()
             );
         }

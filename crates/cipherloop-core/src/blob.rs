@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Error, Result,
+    cert::{GroupCert, MembershipCert},
     crypto::{self, Capsule, CapsuleFrag, Ed25519SigningKey, UmbralPublicKey, UmbralSecretKey},
     encoding::{Enc, b64},
     error::invalid,
@@ -30,6 +31,8 @@ pub struct Blob {
     pub payload: Vec<u8>,
     #[serde(with = "b64")]
     pub payload_sha256: [u8; 32],
+    /// Root-signed proof that the sender is a member of `group`.
+    pub sender_cert: MembershipCert,
     #[serde(with = "b64")]
     pub sender_sig: [u8; 64],
 }
@@ -84,18 +87,25 @@ impl Blob {
             .bytes(&self.capsule)
             .bytes(&self.enc_dek)
             .bytes(&self.nonce)
-            .bytes(&self.payload_sha256);
+            .bytes(&self.payload_sha256)
+            .bytes(&self.sender_cert.hash());
         e.finish()
     }
 
-    /// Encrypts `data` for `group` with a fresh DEK and signs it as `sender_id`.
+    /// Encrypts `data` for the certificate's group with a fresh DEK and signs it as the
+    /// certificate's machine.
     pub fn seal(
-        sender_id: &str,
+        sender_cert: &MembershipCert,
         sender_sk: &Ed25519SigningKey,
-        group: &str,
         gpk: &UmbralPublicKey,
         data: &[u8],
     ) -> Result<Blob> {
+        if sender_sk.verifying_key().to_bytes() != sender_cert.ed25519_pk {
+            return Err(invalid(
+                "signing key does not match the membership certificate",
+            ));
+        }
+        let (sender_id, group) = (sender_cert.machine_id.as_str(), sender_cert.group.as_str());
         let blob_id = hex::encode(crypto::random_bytes::<16>());
         let dek = Zeroizing::new(crypto::random_bytes::<32>());
         let (capsule, enc_dek) = umbral_pre::encrypt(gpk, dek.as_slice())
@@ -112,6 +122,7 @@ impl Blob {
             nonce,
             payload_sha256: crypto::sha256(&payload),
             payload,
+            sender_cert: sender_cert.clone(),
             sender_sig: [0; 64],
         };
         blob.sender_sig = crypto::ed25519_sign(sender_sk, &blob.signing_bytes());
@@ -127,6 +138,26 @@ impl Blob {
             return Err(invalid("payload hash mismatch"));
         }
         crypto::ed25519_verify(sender_pk, &self.signing_bytes(), &self.sender_sig, "blob")
+    }
+
+    /// Reader check without a directory: the sender's membership certificate must be signed by
+    /// the root, name this blob's group and sender, and not be newer than the reader's view of
+    /// the group; the blob must be signed with the certified key.
+    pub fn verify_sender_cert(&self, root_pk: &[u8; 32], group_cert: &GroupCert) -> Result<()> {
+        let c = &self.sender_cert;
+        c.verify(root_pk)?;
+        if c.group != self.group || c.machine_id != self.sender_id {
+            return Err(invalid("sender certificate does not match the blob"));
+        }
+        if group_cert.group != self.group {
+            return Err(invalid("group certificate does not match the blob"));
+        }
+        if c.gversion_from > group_cert.gversion {
+            return Err(invalid(
+                "sender certificate is newer than the known group version",
+            ));
+        }
+        self.verify_sender(&c.ed25519_pk)
     }
 
     /// Member path: decrypts using a cfrag produced by the server with this member's kfrag.
@@ -181,19 +212,108 @@ mod tests {
         gsk: UmbralSecretKey,
         gpk: UmbralPublicKey,
         signer: UmbralSigner,
+        root: Ed25519SigningKey,
         sender: Ed25519SigningKey,
+        cert: MembershipCert,
         reader: UmbralSecretKey,
+    }
+
+    fn membership(
+        root: &Ed25519SigningKey,
+        sender: &Ed25519SigningKey,
+        group: &str,
+    ) -> MembershipCert {
+        let mut c = MembershipCert {
+            group: group.into(),
+            gversion_from: 1,
+            machine_id: "m2".into(),
+            ed25519_pk: sender.verifying_key().to_bytes(),
+            issued_at: 1,
+            root_sig: [0; 64],
+        };
+        c.sign(root);
+        c
     }
 
     fn fixture() -> Fixture {
         let gsk = UmbralSecretKey::random();
+        let root = ed25519_generate();
+        let sender = ed25519_generate();
         Fixture {
             gpk: gsk.public_key(),
             gsk,
             signer: UmbralSigner::new(UmbralSecretKey::random()),
-            sender: ed25519_generate(),
+            cert: membership(&root, &sender, "ops"),
+            root,
+            sender,
             reader: UmbralSecretKey::random(),
         }
+    }
+
+    fn seal(f: &Fixture, data: &[u8]) -> Blob {
+        Blob::seal(&f.cert, &f.sender, &f.gpk, data).unwrap()
+    }
+
+    fn group_cert(f: &Fixture, group: &str, gversion: u64) -> GroupCert {
+        let mut c = GroupCert {
+            group: group.into(),
+            gversion,
+            gpk: crypto::umbral_pk_bytes(&f.gpk),
+            root_umbral_verifying_pk: crypto::umbral_pk_bytes(&f.signer.verifying_key()),
+            issued_at: 1,
+            root_sig: [0; 64],
+        };
+        c.sign(&f.root);
+        c
+    }
+
+    #[test]
+    fn sender_certificate_checks() {
+        let f = fixture();
+        let rpk = f.root.verifying_key().to_bytes();
+        let blob = seal(&f, b"x");
+        blob.verify_sender_cert(&rpk, &group_cert(&f, "ops", 1))
+            .unwrap();
+        blob.verify_sender_cert(&rpk, &group_cert(&f, "ops", 5))
+            .unwrap();
+
+        // Reader's group view is older than the sender's membership.
+        assert!(
+            blob.verify_sender_cert(&rpk, &group_cert(&f, "ops", 0))
+                .is_err()
+        );
+        // Group certificate for another group.
+        assert!(
+            blob.verify_sender_cert(&rpk, &group_cert(&f, "billing", 1))
+                .is_err()
+        );
+        // Certificates signed by a different root.
+        assert!(
+            blob.verify_sender_cert(
+                &ed25519_generate().verifying_key().to_bytes(),
+                &group_cert(&f, "ops", 1)
+            )
+            .is_err()
+        );
+
+        // A valid certificate for another group cannot be used for an ops blob.
+        let billing = membership(&f.root, &f.sender, "billing");
+        let mut swapped = blob.clone();
+        swapped.sender_cert = billing.clone();
+        assert!(
+            swapped
+                .verify_sender_cert(&rpk, &group_cert(&f, "ops", 1))
+                .is_err()
+        );
+        let billing_blob = Blob::seal(&billing, &f.sender, &f.gpk, b"x").unwrap();
+        assert!(
+            billing_blob
+                .verify_sender_cert(&rpk, &group_cert(&f, "ops", 1))
+                .is_err()
+        );
+
+        // Sealing with a key that does not match the certificate is refused.
+        assert!(Blob::seal(&f.cert, &ed25519_generate(), &f.gpk, b"x").is_err());
     }
 
     fn cfrag_for(f: &Fixture, blob: &Blob, reader: &UmbralSecretKey) -> Vec<u8> {
@@ -206,7 +326,7 @@ mod tests {
     #[test]
     fn roundtrip_member_and_recovery() {
         let f = fixture();
-        let blob = Blob::seal("m2", &f.sender, "ops", &f.gpk, b"secret data").unwrap();
+        let blob = seal(&f, b"secret data");
         blob.verify_sender(&f.sender.verifying_key().to_bytes())
             .unwrap();
         let cf = cfrag_for(&f, &blob, &f.reader);
@@ -220,8 +340,8 @@ mod tests {
     #[test]
     fn unique_dek_per_blob() {
         let f = fixture();
-        let a = Blob::seal("m2", &f.sender, "ops", &f.gpk, b"same").unwrap();
-        let b = Blob::seal("m2", &f.sender, "ops", &f.gpk, b"same").unwrap();
+        let a = seal(&f, b"same");
+        let b = seal(&f, b"same");
         assert_ne!(a.capsule, b.capsule);
         assert_ne!(a.payload, b.payload);
     }
@@ -229,7 +349,7 @@ mod tests {
     #[test]
     fn cfrag_for_other_member_is_useless() {
         let f = fixture();
-        let blob = Blob::seal("m2", &f.sender, "ops", &f.gpk, b"x").unwrap();
+        let blob = seal(&f, b"x");
         let other = UmbralSecretKey::random();
         let cf = cfrag_for(&f, &blob, &other);
         assert!(
@@ -241,8 +361,8 @@ mod tests {
     #[test]
     fn cfrag_for_other_capsule_rejected() {
         let f = fixture();
-        let a = Blob::seal("m2", &f.sender, "ops", &f.gpk, b"a").unwrap();
-        let b = Blob::seal("m2", &f.sender, "ops", &f.gpk, b"b").unwrap();
+        let a = seal(&f, b"a");
+        let b = seal(&f, b"b");
         let cf_b = cfrag_for(&f, &b, &f.reader);
         assert!(
             a.open_reencrypted(&f.reader, &f.gpk, &f.signer.verifying_key(), &cf_b)
@@ -254,7 +374,7 @@ mod tests {
     fn tampering_detected() {
         let f = fixture();
         let pk = f.sender.verifying_key().to_bytes();
-        let blob = Blob::seal("m2", &f.sender, "ops", &f.gpk, b"payload").unwrap();
+        let blob = seal(&f, b"payload");
 
         let mut t = blob.clone();
         t.payload[0] ^= 1;
