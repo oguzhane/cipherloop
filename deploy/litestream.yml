@@ -16,5 +16,4 @@ dbs:
   - path: /var/lib/cipherloop/server.db
     replica:
       url: s3://${CIPHERLOOP_BACKUP_BUCKET}/cipherloop/server.db
-      # Local test replica instead of S3:
-      # url: file:///var/backups/cipherloop/server.db
+      # For a filesystem replica instead of S3, see deploy/litestream-file.yml.

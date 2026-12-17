@@ -76,7 +76,7 @@ before the upgrade: they still contain kfrags.
 
 ## Litestream configuration
 
-See [`deploy/litestream.yml`](../deploy/litestream.yml):
+S3, see [`deploy/litestream.yml`](../deploy/litestream.yml):
 
 ```yaml
 dbs:
@@ -85,13 +85,28 @@ dbs:
       url: s3://${CIPHERLOOP_BACKUP_BUCKET}/cipherloop/server.db
 ```
 
+Local filesystem (a second disk, NAS or NFS mount), see
+[`deploy/litestream-file.yml`](../deploy/litestream-file.yml):
+
+```yaml
+dbs:
+  - path: /var/lib/cipherloop/server.db
+    replica:
+      url: file:///var/backups/cipherloop/server.db
+```
+
+Put the replica directory on a different disk or mount than `/var/lib/cipherloop`, make it
+accessible only to the Litestream user (`chmod 700`), and prefer an encrypted volume:
+Litestream v0.5 doesn't encrypt backups.
+
 Never list `server-kfrags.db` or `server-nonces.db`.
 
 ## Restore runbook
 
 1. Stop the server.
 2. Restore the main database:
-   `litestream restore -o /var/lib/cipherloop/server.db s3://<bucket>/cipherloop/server.db`.
+   `litestream restore -o /var/lib/cipherloop/server.db s3://<bucket>/cipherloop/server.db`
+   (filesystem replica: `file:///var/backups/cipherloop/server.db`).
    Add `-timestamp` for point-in-time restore.
 3. Local files:
    - **Nonces:** start with an empty `server-nonces.db`. Losing nonces only reopens a replay
