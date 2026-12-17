@@ -68,7 +68,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/admin/update", post(admin_update))
         .route("/v1/me", get(get_me))
         .route("/v1/blobs", post(put_blob))
-        .route("/v1/blobs/{id}", get(get_blob))
+        .route("/v1/groups/{group}/blobs/{*id}", get(get_blob))
         .route("/v1/groups/{group}/blobs", get(list_blobs))
         .route("/v1/groups/{group}/leave", post(leave))
         .layer(DefaultBodyLimit::max(body_limit))
@@ -291,7 +291,7 @@ async fn put_blob(
     let seq = db
         .insert_blob(&blob, now_unix())
         .map_err(internal)?
-        .ok_or_else(|| err(StatusCode::CONFLICT, "blob id already exists"))?;
+        .ok_or_else(|| err(StatusCode::CONFLICT, "blob id already exists in this group"))?;
     Ok((
         StatusCode::CREATED,
         Json(PutBlobResponse {
@@ -306,15 +306,22 @@ async fn get_blob(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    UrlPath(id): UrlPath<String>,
+    UrlPath((group, id)): UrlPath<(String, String)>,
 ) -> ApiResult<Json<GetBlobResponse>> {
     let machine = authenticate(&st, &method, &uri, &headers, &[])?;
     let (stored, kfrag, gpk, signer_vk) = {
         let db = st.db();
-        let stored = db.blob(&id).map_err(internal)?.ok_or_else(not_found)?;
-        let group = &stored.blob.group;
-        // Non-members get the same answer as for a missing blob.
+        let group = &group;
+        // Membership is checked before the lookup, so non-members get the same answer whether
+        // or not the id exists in this group.
         let membership = active_membership(&db, group, &machine.id)?.ok_or_else(not_found)?;
+        if !valid_blob_id(&id) {
+            return Err(not_found());
+        }
+        let stored = db
+            .blob(group, &id)
+            .map_err(internal)?
+            .ok_or_else(not_found)?;
         let grp = db.group(group).map_err(internal)?.ok_or_else(not_found)?;
         if !grp.share_history && stored.seq < membership.access_from_seq {
             return Err(not_found());

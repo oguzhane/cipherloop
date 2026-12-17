@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS kfrags (
 );
 CREATE TABLE IF NOT EXISTS blobs (
     seq            INTEGER PRIMARY KEY AUTOINCREMENT,
-    blob_id        TEXT NOT NULL UNIQUE,
+    blob_id        TEXT NOT NULL,
     grp            TEXT NOT NULL,
     sender_id      TEXT NOT NULL,
     stored_at      INTEGER NOT NULL,
@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS blobs (
     payload        BLOB NOT NULL,
     payload_sha256 BLOB NOT NULL,
     sender_sig     BLOB NOT NULL,
-    sender_cert    TEXT NOT NULL
+    sender_cert    TEXT NOT NULL,
+    UNIQUE (grp, blob_id)
 );
 CREATE INDEX IF NOT EXISTS blobs_by_group ON blobs (grp, seq);
 -- Root-signed certificates handed to members (latest per group; one per membership).
@@ -346,7 +347,7 @@ impl Db {
 
     // ---------- blobs ----------
 
-    /// Inserts a blob; returns `None` if the blob id already exists.
+    /// Inserts a blob; returns `None` if the group already has a blob with this id.
     pub fn insert_blob(&self, b: &Blob, now: u64) -> Result<Option<u64>> {
         let res = self.conn.execute(
             "INSERT INTO blobs (blob_id, grp, sender_id, stored_at, capsule, enc_dek, nonce,
@@ -377,11 +378,12 @@ impl Db {
         }
     }
 
-    pub fn blob(&self, blob_id: &str) -> Result<Option<StoredBlob>> {
+    /// Blob ids are unique per group, so a lookup needs both.
+    pub fn blob(&self, grp: &str, blob_id: &str) -> Result<Option<StoredBlob>> {
         let mut stmt = self
             .conn
-            .prepare(&format!("{BLOB_SELECT} WHERE blob_id = ?1"))?;
-        stmt.query_row([blob_id], row_to_blob)
+            .prepare(&format!("{BLOB_SELECT} WHERE grp = ?1 AND blob_id = ?2"))?;
+        stmt.query_row([grp, blob_id], row_to_blob)
             .optional()?
             .transpose()
     }

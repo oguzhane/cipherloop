@@ -145,36 +145,102 @@ async fn full_lifecycle() {
     );
 
     // --- 1. cross-member reads, non-members denied ---
-    let a = m1.put("ops", b"ops report").await.unwrap();
-    let b1 = m2.put("billing", b"invoice 1").await.unwrap();
-    let b2 = m3.put("billing", b"invoice 2 from m3").await.unwrap();
-    let b4 = m4.put("billing", b"invoice from m4").await.unwrap();
-    assert_eq!(*m5.get(&a).await.unwrap().data, b"ops report");
-    assert_eq!(*m2.get(&a).await.unwrap().data, b"ops report");
+    let a = m1
+        .put("ops", "reports/2026/q4", b"ops report")
+        .await
+        .unwrap();
+    let b1 = m2
+        .put("billing", "invoices/2026/01", b"invoice 1")
+        .await
+        .unwrap();
+    let b2 = m3
+        .put("billing", "invoices/2026/02", b"invoice 2 from m3")
+        .await
+        .unwrap();
+    let b4 = m4
+        .put("billing", "invoices/2026/04", b"invoice from m4")
+        .await
+        .unwrap();
+    assert_eq!(*m5.get("ops", &a).await.unwrap().data, b"ops report");
+    assert_eq!(*m2.get("ops", &a).await.unwrap().data, b"ops report");
     assert_eq!(
-        *m1.get(&a).await.unwrap().data,
+        *m1.get("ops", &a).await.unwrap().data,
         b"ops report",
         "sender reads its own blob"
     );
-    assert_eq!(*m4.get(&b2).await.unwrap().data, b"invoice 2 from m3");
-    assert_eq!(*m3.get(&b1).await.unwrap().data, b"invoice 1");
     assert_eq!(
-        status(m3.get(&a).await),
+        *m4.get("billing", &b2).await.unwrap().data,
+        b"invoice 2 from m3"
+    );
+    assert_eq!(*m3.get("billing", &b1).await.unwrap().data, b"invoice 1");
+    assert_eq!(
+        status(m3.get("ops", &a).await),
         StatusCode::NOT_FOUND,
         "m3 is not in ops"
     );
     assert_eq!(
-        status(m1.get(&b1).await),
+        status(m1.get("billing", &b1).await),
         StatusCode::NOT_FOUND,
         "m1 is not in billing"
     );
     assert!(
-        m1.put("billing", b"x").await.is_err(),
+        m1.put("billing", "x", b"x").await.is_err(),
         "agent refuses non-member put"
     );
-    let ghost = format!("/v1/blobs/{}", "0".repeat(32));
     assert_eq!(
-        status(raw_get(&w, "m1", &ghost).await),
+        status(raw_get(&w, "m1", "/v1/groups/ops/blobs/does/not/exist").await),
+        StatusCode::NOT_FOUND
+    );
+
+    // --- sender-chosen ids: unique per group ---
+    assert_eq!(
+        status(m2.put("ops", "reports/2026/q4", b"dup").await),
+        StatusCode::CONFLICT,
+        "same id in the same group"
+    );
+    assert_eq!(
+        *m5.get("ops", &a).await.unwrap().data,
+        b"ops report",
+        "not overwritten"
+    );
+    let same_id = m2
+        .put("billing", "reports/2026/q4", b"billing copy")
+        .await
+        .unwrap();
+    assert_eq!(same_id, a, "the same id is free in another group");
+    assert_eq!(*m4.get("billing", &a).await.unwrap().data, b"billing copy");
+    assert!(
+        m2.put("ops", "a//b", b"x").await.is_err(),
+        "agent rejects invalid ids"
+    );
+    // A member bypassing the agent with an invalid id is rejected by the server.
+    let m2_ops_cert = pkg
+        .membership_certs
+        .iter()
+        .find(|c| c.group == "ops" && c.machine_id == "m2")
+        .unwrap()
+        .clone();
+    let mut bad_id = Blob::seal(
+        "ok",
+        &m2_ops_cert,
+        &w.ids["m2"].ed_sk(),
+        &gpk_of(&w, "ops"),
+        b"x",
+    )
+    .unwrap();
+    bad_id.blob_id = "../escape".into();
+    bad_id.sender_sig = crypto::ed25519_sign(&w.ids["m2"].ed_sk(), &bad_id.signing_bytes());
+    assert_eq!(
+        status(raw_post(&w, "m2", "/v1/blobs", &bad_id).await),
+        StatusCode::BAD_REQUEST
+    );
+    // A non-member gets the same 404 for an existing and a missing id in another group.
+    assert_eq!(
+        status(raw_get(&w, "m1", &format!("/v1/groups/billing/blobs/{b1}")).await),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status(raw_get(&w, "m1", "/v1/groups/billing/blobs/nope").await),
         StatusCode::NOT_FOUND
     );
 
@@ -186,7 +252,9 @@ async fn full_lifecycle() {
         .find(|c| c.group == "ops" && c.machine_id == "m1")
         .unwrap()
         .clone();
+    // The id already exists in billing: a non-member still gets 403, never 409.
     let mut forged = Blob::seal(
+        &b1,
         &m1_ops_cert,
         &w.ids["m1"].ed_sk(),
         &gpk_of(&w, "billing"),
@@ -245,19 +313,22 @@ async fn full_lifecycle() {
     w.root.group_remove("billing", &ids(&["m3"])).unwrap();
     let pkg = w.publish().await;
     assert!(pkg.kfrags.is_empty(), "removal needs no new key material");
-    assert_eq!(status(m3.get(&b1).await), StatusCode::NOT_FOUND);
+    assert_eq!(status(m3.get("billing", &b1).await), StatusCode::NOT_FOUND);
     assert_eq!(
-        status(m3.get(&b2).await),
+        status(m3.get("billing", &b2).await),
         StatusCode::NOT_FOUND,
         "even its own old blob"
     );
-    assert!(m3.put("billing", b"x").await.is_err());
+    assert!(m3.put("billing", "x", b"x").await.is_err());
     assert!(
         m3.groups().await.unwrap().is_empty(),
         "removed member no longer sees billing"
     );
-    assert_eq!(*m2.get(&b2).await.unwrap().data, b"invoice 2 from m3");
-    assert_eq!(*m4.get(&b1).await.unwrap().data, b"invoice 1");
+    assert_eq!(
+        *m2.get("billing", &b2).await.unwrap().data,
+        b"invoice 2 from m3"
+    );
+    assert_eq!(*m4.get("billing", &b1).await.unwrap().data, b"invoice 1");
 
     // m3's kfrag bytes are physically gone from the database files (secure_delete + checkpoint).
     assert!(
@@ -284,17 +355,20 @@ async fn full_lifecycle() {
     w.publish().await;
     let (m6, m7) = (w.agent("m6"), w.agent("m7"));
     assert_eq!(
-        *m6.get(&a).await.unwrap().data,
+        *m6.get("ops", &a).await.unwrap().data,
         b"ops report",
         "ops shares history"
     );
     assert_eq!(
-        status(m7.get(&b1).await),
+        status(m7.get("billing", &b1).await),
         StatusCode::NOT_FOUND,
         "billing hides history"
     );
-    let b3 = m2.put("billing", b"invoice 3").await.unwrap();
-    assert_eq!(*m7.get(&b3).await.unwrap().data, b"invoice 3");
+    let b3 = m2
+        .put("billing", "invoices/2026/03", b"invoice 3")
+        .await
+        .unwrap();
+    assert_eq!(*m7.get("billing", &b3).await.unwrap().data, b"invoice 3");
     let visible: Vec<_> = m7
         .list("billing", 0, 100)
         .await
@@ -303,15 +377,15 @@ async fn full_lifecycle() {
         .map(|b| b.blob_id)
         .collect();
     assert_eq!(visible, vec![b3.clone()]);
-    assert_eq!(m2.list("billing", 0, 100).await.unwrap().len(), 4);
+    assert_eq!(m2.list("billing", 0, 100).await.unwrap().len(), 5);
 
     // --- 4. leave: immediate, and sticky until the root applies it ---
     m5.leave("ops").await.unwrap();
-    assert_eq!(status(m5.get(&a).await), StatusCode::NOT_FOUND);
+    assert_eq!(status(m5.get("ops", &a).await), StatusCode::NOT_FOUND);
     w.root.group_create("misc", false).unwrap();
     w.publish().await; // manifest still lists m5 in ops
     assert_eq!(
-        status(m5.get(&a).await),
+        status(m5.get("ops", &a).await),
         StatusCode::NOT_FOUND,
         "left stays left"
     );
@@ -321,14 +395,17 @@ async fn full_lifecycle() {
     assert_eq!(outcome[0].status, "removed");
     let pkg = w.publish().await;
     assert!(!pkg.manifest.is_member("ops", "m5"));
-    assert_eq!(status(m5.get(&a).await), StatusCode::NOT_FOUND);
+    assert_eq!(status(m5.get("ops", &a).await), StatusCode::NOT_FOUND);
 
     // --- 5. revoked machine cannot even authenticate ---
     w.root.revoke("m4").unwrap();
     w.publish().await;
-    assert_eq!(status(m4.get(&b1).await), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        *m2.get(&b4).await.unwrap().data,
+        status(m4.get("billing", &b1).await),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        *m2.get("billing", &b4).await.unwrap().data,
         b"invoice from m4",
         "its blobs stay readable"
     );
@@ -381,13 +458,14 @@ async fn full_lifecycle() {
 
     // --- 7. disaster recovery: the root decrypts everything offline ---
     let export = cipherloop_server::export_blobs(&w.server.db_path, None, 0, &[]).unwrap();
-    assert_eq!(export.blobs.len(), 5);
+    assert_eq!(export.blobs.len(), 6);
     let expected: BTreeMap<_, &[u8]> = [
-        (a.clone(), &b"ops report"[..]),
-        (b1.clone(), b"invoice 1"),
-        (b2.clone(), b"invoice 2 from m3"),
-        (b4.clone(), b"invoice from m4"),
-        (b3.clone(), b"invoice 3"),
+        (("ops", a.clone()), &b"ops report"[..]),
+        (("billing", a.clone()), b"billing copy"),
+        (("billing", b1.clone()), b"invoice 1"),
+        (("billing", b2.clone()), b"invoice 2 from m3"),
+        (("billing", b4.clone()), b"invoice from m4"),
+        (("billing", b3.clone()), b"invoice 3"),
     ]
     .into_iter()
     .collect();
@@ -396,14 +474,14 @@ async fn full_lifecycle() {
     tampered_blob.payload[0] ^= 1;
     blobs.push(tampered_blob);
     let results = w.root.recover(&blobs);
-    for r in &results[..5] {
+    for r in &results[..6] {
         assert_eq!(r.status, "ok", "{r:?}");
         assert_eq!(
             r.plaintext.as_deref().unwrap().as_slice(),
-            expected[&r.blob_id]
+            expected[&(r.group.as_str(), r.blob_id.clone())]
         );
     }
-    assert_eq!(results[5].status, "bad_signature");
+    assert_eq!(results[6].status, "bad_signature");
 
     // Recovery straight from a raw database copy.
     let from_db = cipherloop_root::read_blobs_from_db(
@@ -415,7 +493,7 @@ async fn full_lifecycle() {
     )
     .unwrap();
     let rec = w.root.recover(&from_db);
-    assert_eq!(rec.len(), 3);
+    assert_eq!(rec.len(), 4);
     assert!(rec.iter().all(|r| r.status == "ok"));
 }
 
@@ -517,7 +595,10 @@ fn attempt_decrypt_with_stolen_db(
     let blobs = cipherloop_root::read_blobs_from_db(db, &Default::default()).unwrap();
     let mut decrypted = 0;
     for id in blob_ids {
-        let blob = blobs.iter().find(|b| &&b.blob_id == id).unwrap();
+        let blob = blobs
+            .iter()
+            .find(|b| &&b.blob_id == id && b.group == "billing")
+            .unwrap();
         let gpk = gpk_of(w, &blob.group);
         let capsule: Capsule = crypto::from_umbral_bytes(&blob.capsule, "capsule").unwrap();
         // Direct decryption with the member key fails: capsules are under the group key.

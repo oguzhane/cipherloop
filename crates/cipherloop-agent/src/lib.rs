@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cipherloop_core::{
     Error as CoreError,
-    blob::{Blob, BlobMeta, GetBlobResponse},
+    blob::{Blob, BlobMeta, GetBlobResponse, valid_blob_id},
     cert::{MeResponse, MyGroup},
     crypto::{
         self, Ed25519SigningKey, UMBRAL_SEED_LEN, UmbralSecretKey, umbral_pk_bytes,
@@ -349,21 +349,36 @@ impl Agent {
 
     // ---------- blobs ----------
 
-    /// Encrypts `data` for `group` and uploads it. Returns the blob id.
-    pub async fn put(&self, group: &str, data: &[u8]) -> Result<String> {
+    /// Encrypts `data` for `group` under the sender-chosen `blob_id` and uploads it. The id must
+    /// not already exist in the group (the server answers 409 otherwise).
+    pub async fn put(&self, group: &str, blob_id: &str, data: &[u8]) -> Result<String> {
+        ensure!(valid_blob_id(blob_id), "invalid blob id {blob_id:?}");
         let g = self.my_group(group).await?;
         let gpk = crypto::umbral_pk_from(&g.group_cert.gpk)?;
-        let blob = Blob::seal(&g.membership_cert, &self.identity.ed_sk(), &gpk, data)?;
+        let blob = Blob::seal(
+            blob_id,
+            &g.membership_cert,
+            &self.identity.ed_sk(),
+            &gpk,
+            data,
+        )?;
         self.send(Method::POST, "/v1/blobs", serde_json::to_vec(&blob)?)
             .await?;
         Ok(blob.blob_id)
     }
 
-    /// Downloads a blob with a cfrag for this machine, verifies everything and decrypts it.
-    pub async fn get(&self, blob_id: &str) -> Result<Opened> {
-        let resp: GetBlobResponse = self.get_json(&format!("/v1/blobs/{blob_id}")).await?;
+    /// Downloads a blob of `group` with a cfrag for this machine, verifies everything and
+    /// decrypts it.
+    pub async fn get(&self, group: &str, blob_id: &str) -> Result<Opened> {
+        ensure!(valid_blob_id(blob_id), "invalid blob id {blob_id:?}");
+        let resp: GetBlobResponse = self
+            .get_json(&format!("/v1/groups/{group}/blobs/{blob_id}"))
+            .await?;
         let blob = &resp.blob;
-        ensure!(blob.blob_id == blob_id, "server returned a different blob");
+        ensure!(
+            blob.blob_id == blob_id && blob.group == group,
+            "server returned a different blob"
+        );
         let g = self.my_group(&blob.group).await?;
         blob.verify_sender_cert(&self.root_pk, &g.group_cert)?;
         let data = blob.open_reencrypted(

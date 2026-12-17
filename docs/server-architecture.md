@@ -166,8 +166,8 @@ but only a correctly signed one is applied.
 | `GET /v1/health` | none | inline | 200 `ok` | – |
 | `POST /v1/admin/update` | root signature | `admin_update` | 200 `{version}` | 400 invalid package; 409 version ≤ current |
 | `GET /v1/me` | machine | `get_me` | 200 `{machine_id, groups: [{group_cert, membership_cert}]}` (own groups only) | 401 |
-| `POST /v1/blobs` | machine | `put_blob` | 201 `{blob_id, seq}` | 400 bad blob or certificate; 401; 403 wrong sender, mismatched certificate or not a member; 409 duplicate id; 413 too large |
-| `GET /v1/blobs/{id}` | machine | `get_blob` | 200 `{blob, seq, stored_at, cfrag}` | 401; 404 missing, not a member, history-blocked or no kfrag |
+| `POST /v1/blobs` | machine | `put_blob` | 201 `{blob_id, seq}` | 400 bad blob, id or certificate; 401; 403 wrong sender, mismatched certificate or not a member; 409 id already exists in the group; 413 too large |
+| `GET /v1/groups/{g}/blobs/{*id}` | machine | `get_blob` | 200 `{blob, seq, stored_at, cfrag}` | 401; 404 missing, not a member, history-blocked or no kfrag |
 | `GET /v1/groups/{g}/blobs?after=&limit=` | machine | `list_blobs` | 200 `[BlobMeta]` | 401; 404 not a member |
 | `POST /v1/groups/{g}/leave` | machine | `leave` | 204 | 400 mismatched, stale or badly signed request; 401; 404 not an active member |
 
@@ -190,14 +190,15 @@ certificates against its pinned root key and checks rollback per group.
 1. Authenticate (the signature covers the body).
 2. Parse the `Blob`.
 3. `sender_id` must equal the authenticated machine (otherwise 403).
-4. `valid_blob_id`.
+4. `valid_blob_id`: the sender-chosen id follows the id rules (otherwise 400).
 5. Size: `payload.len() ≤ max_payload` (otherwise 413).
 6. `verify_sender` (payload hash plus Ed25519 signature, which also covers the certificate hash)
    and the capsule must parse.
 7. `sender_cert` must be root-signed and name `blob.group`, the caller and the caller's key
    (otherwise 400 or 403).
 8. The caller must be an **active** member of `blob.group` (otherwise 403).
-9. Insert; a `UNIQUE(blob_id)` conflict gives 409.
+9. Insert; a `UNIQUE(grp, blob_id)` conflict gives 409. Membership is checked first, so only
+   members of the group can ever see a 409. Non-members can't probe which ids exist.
 
 ### `get_blob`
 1. Authenticate.
@@ -248,7 +249,8 @@ measured on a running server.
 | Transport | HTTP/1.1 (TLS terminated by a proxy in front of the server) |
 | Bodies | UTF-8 JSON. Requests with a body send `content-type: application/json` |
 | Responses | JSON. Exceptions: `GET /v1/health` returns plain `ok`, and `204` responses have no body |
-| Byte fields | standard base64 **with padding** (RFC 4648 §4), never hex. The one exception is `blob_id`, which is 32 lowercase hex characters |
+| Byte fields | standard base64 **with padding** (RFC 4648 §4), never hex |
+| `blob_id` | sender-chosen text: 1–200 bytes of `[A-Za-z0-9._/-]`, case-sensitive, with no leading or trailing `/`, no empty segment and no `.`/`..` segment. These characters need no percent-encoding, so the id appears literally in the path |
 | Integers | JSON numbers (unsigned 64-bit). Times are unix seconds (UTC) |
 | Identifiers | machine ids and group names match `[a-z0-9][a-z0-9._-]{0,63}` |
 | Field order | irrelevant in JSON; signatures cover the canonical encoding ([§6.4](#64-signed-bytes)), never JSON text |
@@ -408,7 +410,7 @@ Request body:
 
 ```json
 {
-  "blob_id": "df43c02158c6fadcd8cbed5751e89600",
+  "blob_id": "reports/2026/q4",
   "group": "ops",
   "sender_id": "m1",
   "capsule": "k8QhAy3bCKJ5hHw1iuPi…",
@@ -426,7 +428,7 @@ Request body:
 | Rule | Error |
 |---|---|
 | `sender_id` must equal `x-cl-machine` | 403 |
-| `blob_id` must be 32 lowercase hex characters and not used before | 400 / 409 |
+| `blob_id` must follow the id rules and not already exist in the group | 400 / 409 |
 | `payload_sha256 == SHA-256(payload)`, and `sender_sig` must verify | 400 |
 | decoded `payload` must be at most `max_payload` (64 MiB by default) | 413 |
 | `sender_cert` must be root-signed and name the blob's `group`, the caller and the caller's key | 400 / 403 |
@@ -435,14 +437,18 @@ Request body:
 Response `201`:
 
 ```json
-{ "blob_id": "df43c02158c6fadcd8cbed5751e89600", "seq": 1 }
+{ "blob_id": "reports/2026/q4", "seq": 1 }
 ```
 
-#### `GET /v1/blobs/{blob_id}`: `GetBlobResponse`
+#### `GET /v1/groups/{group}/blobs/{blob_id}`: `GetBlobResponse`
+
+The id may contain `/`, for example `GET /v1/groups/ops/blobs/reports/2026/q4.pdf`. Membership
+of `{group}` is checked **before** the lookup, so a non-member gets the same 404 whether or not
+the id exists.
 
 ```json
 {
-  "blob": { "blob_id": "df43c021…", "group": "ops", "sender_id": "m1", "capsule": "…", "enc_dek": "…",
+  "blob": { "blob_id": "reports/2026/q4", "group": "ops", "sender_id": "m1", "capsule": "…", "enc_dek": "…",
             "nonce": "…", "payload": "…", "payload_sha256": "…", "sender_cert": { … }, "sender_sig": "…" },
   "seq": 1,
   "stored_at": 1797379825,
@@ -459,7 +465,7 @@ Response `201`:
 
 ```json
 [
-  { "blob_id": "df43c02158c6fadcd8cbed5751e89600", "group": "ops", "sender_id": "m1",
+  { "blob_id": "reports/2026/q4", "group": "ops", "sender_id": "m1",
     "seq": 1, "stored_at": 1797379825, "size": 57 }
 ]
 ```
@@ -524,7 +530,7 @@ erDiagram
   groups    { text name PK  blob gpk  int share_history }
   memberships { text grp PK  text machine PK  text state  int access_from_seq }
   kfrags    { text grp PK  text machine PK  blob kfrag }
-  blobs     { int seq PK  text blob_id UK  text grp  text sender_id  int stored_at  blob capsule  blob enc_dek  blob nonce  blob payload  blob payload_sha256  blob sender_sig  text sender_cert }
+  blobs     { int seq PK  text blob_id  text grp  text sender_id  int stored_at  blob capsule  blob enc_dek  blob nonce  blob payload  blob payload_sha256  blob sender_sig  text sender_cert }
   group_certs { text grp PK  int gversion  text body }
   membership_certs { text grp PK  text machine PK  text body }
   leaves    { int id PK  text grp  text machine  text request  int created_at }
@@ -556,7 +562,7 @@ erDiagram
 | Column | Meaning |
 |---|---|
 | `seq` | `INTEGER PRIMARY KEY AUTOINCREMENT`: increases and is never reused. Drives the history rule, paging and export order |
-| `blob_id` | random 32-hex-character id from the sender, `UNIQUE` |
+| `blob_id` | sender-chosen id; `UNIQUE (grp, blob_id)`, so ids are unique per group |
 | `grp`, `sender_id` | group and sender (the sender is verified to be the caller) |
 | `stored_at` | server unix time of insert |
 | `capsule`, `enc_dek` | Umbral key wrapper for the per-blob DEK |
@@ -651,7 +657,7 @@ sequenceDiagram
 sequenceDiagram
   participant M5
   participant S as Server
-  M5->>S: GET /v1/blobs/{id} (signed)
+  M5->>S: GET /v1/groups/{g}/blobs/{id} (signed)
   S->>S: authenticate
   rect rgb(240,240,240)
   Note over S: holding the DB lock
@@ -776,6 +782,7 @@ Server behaviour is exercised end to end in `crates/cipherloop-agent/tests/e2e.r
 | Scenario | Verifies |
 |---|---|
 | Cross-member reads; non-member get and put | membership enforcement; 404 for non-members; 403 for a forged put that reuses a certificate from another group |
+| Sender-chosen ids | a duplicate in the same group gets 409; the same id in another group is accepted; an invalid id (`../escape`) gets 400; a non-member gets 403 (not 409) on put and the same 404 for an existing or missing id on get |
 | Minimal disclosure | `/v1/me` lists only the caller's groups and leaks no other group or member; `/v1/manifest` and `/v1/leaves` return 404; a removed member gets an empty group list |
 | Remove m3 from billing | 404 for m3; the kfrag bytes are on disk before removal and **gone after** (`secure_delete` + checkpoint); stolen database plus m3's key decrypts nothing, while the same attack with a member's key works |
 | m6 joins ops (history on), m7 joins billing (history off) | the `access_from_seq` rule for both get and list |

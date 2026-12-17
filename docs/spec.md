@@ -104,12 +104,16 @@ MembershipCert {group, gversion_from, machine_id, ed25519_pk, issued_at, root_si
 
 ### Blob
 ```
-blob_id (32 hex chars, random), group, sender_id,
+blob_id (sender-chosen, unique within group), group, sender_id,
 capsule, enc_dek, nonce, payload, payload_sha256, sender_cert (MembershipCert),
 sender_sig = Ed25519(Enc("…/blob", blob_id, group, sender_id, capsule, enc_dek, nonce,
                          payload_sha256, SHA-256(sender_cert)))
 payload = AES-256-GCM(DEK, data, aad = Enc("…/payload", blob_id, group, sender_id))
 ```
+- **`blob_id`** is chosen by the sender: 1–200 bytes of `[A-Za-z0-9._/-]`, case-sensitive, with no leading or trailing `/`, no empty segment and no `.`/`..` segment. For example, `reports/2026/q4.pdf`.
+- **Uniqueness:** ids are unique **per group**, so the same id may exist in different groups. A
+  second upload with an existing id gets 409, and blobs are never overwritten.
+- **Metadata:** ids are plaintext metadata visible to the server. Don't put secrets in them.
 
 ### Signed request
 - Headers: `x-cl-machine`, `x-cl-ts` (unix seconds), `x-cl-nonce` (32 hex chars), `x-cl-sig`.
@@ -190,7 +194,8 @@ so the root can verify it offline.
 **Disaster recovery**
 - `cipherloop-server export` writes blobs only (no kfrags), or the operator copies the database.
 - The data goes to the root by USB, where `cipherloop-root recover` verifies sender signatures and
-  certificates, decrypts with `gsk`, and writes plaintext files plus `report.json`.
+  certificates, decrypts with `gsk`, and writes `out/<group>/<blob_id>.bin` plus `report.json`.
+  Slashes in ids become subdirectories; the id rules keep every path inside `out`.
 
 ## 6. Server API
 
@@ -198,8 +203,8 @@ so the root can verify it offline.
 |---|---|---|
 | `POST /v1/admin/update` | root signature | apply an update package (409 for stale versions) |
 | `GET /v1/me` | machine | the caller's own groups: group and membership certificates |
-| `POST /v1/blobs` | machine, active member | store a blob (201; 403 for non-members; 409 duplicate id) |
-| `GET /v1/blobs/{id}` | machine, active member + history policy | blob plus cfrag (404 otherwise) |
+| `POST /v1/blobs` | machine, active member | store a blob (201; 403 for non-members; 409 if the id exists in the group) |
+| `GET /v1/groups/{g}/blobs/{id}` | machine, active member + history policy | blob plus cfrag (404 otherwise; membership is checked before the lookup) |
 | `GET /v1/groups/{g}/blobs?after=&limit=` | machine, active member | list visible blobs |
 | `POST /v1/groups/{g}/leave` | machine, active member | leave (204) |
 | `GET /v1/health` | none | liveness |

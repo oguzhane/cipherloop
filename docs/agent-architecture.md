@@ -156,7 +156,7 @@ Agent {
 
 **Public methods:**
 - `identity()`, `id()`
-- `groups()`, `put(group, data)`, `get(blob_id)`, `list(group, after, limit)`
+- `groups()`, `put(group, blob_id, data)`, `get(group, blob_id)`, `list(group, after, limit)`
 - `leave(group)`
 
 All network methods are `async`.
@@ -246,19 +246,22 @@ sequenceDiagram
   participant App as caller
   participant A as Agent
   participant S as Server
-  App->>A: put(group, data)
+  App->>A: put(group, blob_id, data)
   A->>S: groups() → GET /v1/me (verified)
   A->>A: my GroupCert + MembershipCert for group (else: not a member)
   A->>A: gpk = umbral_pk_from(group_cert.gpk)
-  A->>A: Blob::seal(membership_cert, ed_sk, gpk, data)
-  Note over A: random blob_id, random DEK,<br/>capsule + enc_dek = umbral.encrypt(gpk, DEK),<br/>payload = AES-GCM(DEK, data, AAD),<br/>attach sender_cert, sign
+  A->>A: Blob::seal(blob_id, membership_cert, ed_sk, gpk, data)
+  Note over A: valid blob_id, random DEK,<br/>capsule + enc_dek = umbral.encrypt(gpk, DEK),<br/>payload = AES-GCM(DEK, data, AAD),<br/>attach sender_cert, sign
   A->>S: POST /v1/blobs (signed)
-  S-->>A: 201 {blob_id, seq}
+  S-->>A: 201 {blob_id, seq}, or 409 if the id exists in the group
   A-->>App: blob_id
 ```
 
 - **The agent refuses** to encrypt for an unknown group or one it doesn't belong to. The server
   enforces the same rule independently and returns 403.
+- **Sender-chosen id:** `blob_id` is required and checked locally with `valid_blob_id`. It must be
+  unique within the group; the server answers 409 for a duplicate and never overwrites. Ids are
+  plaintext metadata, so don't put secrets in them.
 - **Fresh keys per blob:** each call creates a new DEK and capsule. The DEK lives in a
   `Zeroizing` buffer and never leaves the machine in the clear.
 - **No member keys needed:** the sender uses only `gpk`.
@@ -272,10 +275,10 @@ sequenceDiagram
   participant App as caller
   participant A as Agent
   participant S as Server
-  App->>A: get(blob_id)
-  A->>S: GET /v1/blobs/{id} (signed)
+  App->>A: get(group, blob_id)
+  A->>S: GET /v1/groups/{group}/blobs/{blob_id} (signed)
   S-->>A: {blob, seq, stored_at, cfrag}
-  A->>A: blob.blob_id == requested id
+  A->>A: blob.group and blob.blob_id == requested
   A->>S: groups() → my GroupCert for blob.group (verified)
   A->>A: verify_sender_cert: sender cert root-signed, same group and sender,<br/>gversion_from ≤ my gversion, sender_sig valid
   A->>A: gpk and root signer key from my GroupCert
@@ -286,7 +289,7 @@ sequenceDiagram
 
 | Verification | Detects |
 |---|---|
-| `blob_id` matches the request | the server substituting another blob |
+| `group` and `blob_id` match the request | the server substituting another blob |
 | sender certificate (root-signed, for this group and sender) + `sender_sig` under the certified key | forged blobs; blobs signed by a machine that was never in the group; a tampered capsule, enc_dek, nonce, payload or certificate |
 | cfrag verification against the capsule, root signer, `gpk` and own public key | forged cfrags, or ones made for another member, capsule or group |
 | AES-GCM with AAD `blob_id‖group‖sender_id` | a payload moved to another blob, group or sender |
@@ -330,11 +333,11 @@ cipherloop-agent [--home DIR] <command>        (env CIPHERLOOP_HOME, default ~/.
 | `init --id ID --server URL --root-pub FILE [--out FILE]` | creates them | generate the identity, pin the root key, write `keys.json`, `state.json` and `enroll-<id>.req`, print the fingerprint |
 | `enroll-request --out FILE` | yes | re-export the enrollment request |
 | `fingerprint` | yes | print the id and key fingerprint |
-| `put --group G FILE` | yes | encrypt a file (`-` for stdin) and upload; prints the blob id |
-| `get BLOB_ID [-o FILE]` | yes | download and decrypt to a file (mode 0600) or stdout |
+| `put --group G --id ID FILE` | yes | encrypt a file (`-` for stdin) and upload under the given id (unique within the group); prints the id |
+| `get --group G ID [-o FILE]` | yes | download and decrypt to a file (mode 0600) or stdout |
 | `ls --group G [--after N] [--limit N]` | yes | list visible blobs: `seq  blob_id  sender  stored_at  size` |
 | `leave G` | yes | leave a group (effective immediately) |
-| `groups` | yes | verify and print this machine's groups: `group  gversion  member_since` |
+| `groups` | yes | verify and print this machine's groups: `group  gversion  member_since  gpk` |
 | `upload PKG --server URL` | no | upload a root update package (admin) |
 
 | Environment variable | Meaning |
@@ -348,8 +351,8 @@ cipherloop-agent [--home DIR] <command>        (env CIPHERLOOP_HOME, default ~/.
 cipherloop-agent init --id m1 --server https://server.example --root-pub root.pub
 # carry enroll-m1.req to the root, which enrolls m1 and adds it to groups
 cipherloop-agent groups
-id=$(cipherloop-agent put --group ops report.pdf)
-cipherloop-agent get "$id" -o report.pdf
+cipherloop-agent put --group ops --id reports/2026/q4.pdf report.pdf
+cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf
 ```
 
 ---
@@ -397,6 +400,7 @@ cipherloop-agent get "$id" -o report.pdf
 
 | Scenario | Agent behaviour verified |
 |---|---|
+| Sender-chosen ids | a duplicate in the same group gets 409 and isn't overwritten; the same id in another group is accepted; the agent rejects invalid ids |
 | Cross-member reads | `put` then `get` across members; the sender reads its own blob |
 | Non-member put | refused locally by the agent (and by the server for a forged request that reuses a certificate from another group) |
 | Minimal disclosure | `groups()` returns only the machine's own groups; `/v1/me` leaks no other group or member; there's no manifest or leaves endpoint |

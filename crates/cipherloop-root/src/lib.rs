@@ -7,12 +7,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cipherloop_core::{
-    blob::Blob,
+    blob::{Blob, valid_blob_id},
     cert::{GroupCert, MembershipCert},
     crypto::{
         self, Ed25519SigningKey, UMBRAL_SEED_LEN, UmbralSecretKey, UmbralSigner, umbral_pk_bytes,
@@ -462,6 +462,14 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Where `recover` writes a blob: `<out>/<group>/<blob_id>.bin`. Blob ids may contain `/`, which
+/// become subdirectories; both parts are re-validated so nothing can escape `out`.
+pub fn recovered_path(out: &Path, group: &str, blob_id: &str) -> Result<PathBuf> {
+    ensure!(valid_name(group), "invalid group name {group:?}");
+    ensure!(valid_blob_id(blob_id), "invalid blob id {blob_id:?}");
+    Ok(out.join(group).join(format!("{blob_id}.bin")))
+}
+
 /// Filter for disaster-recovery reads.
 #[derive(Default)]
 pub struct BlobFilter {
@@ -649,6 +657,18 @@ mod tests {
     }
 
     #[test]
+    fn recovered_paths_stay_inside_out_dir() {
+        let out = Path::new("/r");
+        assert_eq!(
+            recovered_path(out, "ops", "reports/2026/q4.pdf").unwrap(),
+            Path::new("/r/ops/reports/2026/q4.pdf.bin")
+        );
+        assert!(recovered_path(out, "ops", "../etc/passwd").is_err());
+        assert!(recovered_path(out, "ops", "/abs").is_err());
+        assert!(recovered_path(out, "../x", "a").is_err());
+    }
+
+    #[test]
     fn state_roundtrip_and_recover() {
         let mut st = RootState::init();
         let (ed, _) = enroll(&mut st, "m1");
@@ -656,7 +676,7 @@ mod tests {
         st.group_add("ops", &["m1".into()]).unwrap();
         let pkg = st.export().unwrap();
         let gpk = st.group_secret("ops").unwrap().public_key();
-        let blob = Blob::seal(&pkg.membership_certs[0], &ed, &gpk, b"dr").unwrap();
+        let blob = Blob::seal("dr/1", &pkg.membership_certs[0], &ed, &gpk, b"dr").unwrap();
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("root.clr");

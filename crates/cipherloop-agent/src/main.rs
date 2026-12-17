@@ -43,14 +43,19 @@ enum Cmd {
     },
     /// Print this machine's id and key fingerprint.
     Fingerprint,
-    /// Encrypt a file (or stdin with `-`) for a group and upload it.
+    /// Encrypt a file (or stdin with `-`) for a group and upload it under the given id.
     Put {
         #[arg(long)]
         group: String,
+        /// Blob id, unique within the group: ASCII letters, digits, `. _ - /` (max 200).
+        #[arg(long)]
+        id: String,
         file: PathBuf,
     },
     /// Download and decrypt a blob.
     Get {
+        #[arg(long)]
+        group: String,
         blob_id: String,
         /// Output file (default: stdout).
         #[arg(short, long)]
@@ -139,17 +144,21 @@ async fn main() -> Result<()> {
                 agent.identity().enroll_request().fingerprint()
             );
         }
-        Cmd::Put { group, file } => {
+        Cmd::Put { group, id, file } => {
             let mut data = Zeroizing::new(Vec::new());
             if file.as_os_str() == "-" {
                 std::io::stdin().read_to_end(&mut data)?;
             } else {
                 *data = std::fs::read(file)?;
             }
-            println!("{}", agent.put(group, &data).await?);
+            println!("{}", agent.put(group, id, &data).await?);
         }
-        Cmd::Get { blob_id, out } => {
-            let opened = agent.get(blob_id).await?;
+        Cmd::Get {
+            group,
+            blob_id,
+            out,
+        } => {
+            let opened = agent.get(group, blob_id).await?;
             match out {
                 Some(p) => write_private(p, &opened.data)?,
                 None => std::io::stdout().write_all(&opened.data)?,
@@ -174,8 +183,11 @@ async fn main() -> Result<()> {
         Cmd::Groups => {
             for g in agent.groups().await? {
                 println!(
-                    "{}\tgversion={}\tmember_since={}",
-                    g.group_cert.group, g.group_cert.gversion, g.membership_cert.gversion_from
+                    "{}\tgversion={}\tmember_since={}\tgpk={}",
+                    g.group_cert.group,
+                    g.group_cert.gversion,
+                    g.membership_cert.gversion_from,
+                    cipherloop_core::encoding::b64_encode(&g.group_cert.gpk)
                 );
             }
         }

@@ -338,7 +338,7 @@ A **blob** is one encrypted item together with everything needed to authenticate
 
 ```text
 Blob {
-  blob_id: String,          // 32 lowercase hex chars (16 random bytes), chosen by the sender
+  blob_id: String,          // sender-chosen, unique within the group (see valid_blob_id)
   group: String,
   sender_id: String,
   capsule: bytes,           // Umbral capsule (key encapsulation under gpk)
@@ -366,7 +366,7 @@ flowchart LR
 
 | Function | Who | Steps |
 |---|---|---|
-| `Blob::seal(sender_cert, sender_sk, gpk, data)` | sender | the signing key must match the certificate; group and sender come from the certificate; random `blob_id`; random DEK (zeroized); `umbral_pre::encrypt(gpk, DEK)` → capsule + enc_dek; random nonce; AES-GCM with AAD; hash the payload; attach the certificate; sign |
+| `Blob::seal(blob_id, sender_cert, sender_sk, gpk, data)` | sender | `blob_id` must pass `valid_blob_id`; the signing key must match the certificate; group and sender come from the certificate; random DEK (zeroized); `umbral_pre::encrypt(gpk, DEK)` → capsule + enc_dek; random nonce; AES-GCM with AAD; hash the payload; attach the certificate; sign |
 | `verify_sender(sender_pk)` | server, root | blob id format, payload hash, Ed25519 signature |
 | `verify_sender_cert(root_pk, group_cert)` | member | `sender_cert` is root-signed and names this blob's group and sender; `group_cert` is for the same group; `sender_cert.gversion_from ≤ group_cert.gversion`; then `verify_sender` with the certified key. No directory of other machines is needed |
 | `open_reencrypted(my_sk, gpk, root_signer_vk, cfrag)` | member | parse the capsule and cfrag; **verify the cfrag** for (capsule, root signer, gpk, my public key); `decrypt_reencrypted` → DEK; open the payload |
@@ -388,7 +388,7 @@ flowchart LR
 - `GetBlobResponse { blob, seq, stored_at, cfrag }`: the server's answer to a read.
 - `BlobMeta { blob_id, group, sender_id, seq, stored_at, size }`: a list entry with no ciphertext.
 - `BlobExport { exported_at, blobs }`: the disaster-recovery file; contains no keys.
-- `valid_blob_id(id)`: 32 lowercase hex characters.
+- `valid_blob_id(id)`: sender-chosen ids are 1–200 bytes of `[A-Za-z0-9._/-]`, case-sensitive, with no leading or trailing `/`, no empty segment and no `.`/`..` segment (`MAX_BLOB_ID_LEN = 200`). The rules make ids safe in URL paths without escaping and safe as relative file paths during recovery. Uniqueness is per group and is enforced by the server.
 
 ---
 
@@ -470,7 +470,7 @@ so the error reveals nothing about which happened.
 
 ## 11. End-to-end walkthrough
 
-Example: M2 sends `invoice.pdf` to group `ops` = {M1, M2, M5}. M5 reads it, M5 is removed later,
+Example: M2 sends `invoice.pdf` (id `invoices/2026/12`) to group `ops` = {M1, M2, M5}. M5 reads it, M5 is removed later,
 and finally the root recovers the blob.
 
 ```mermaid
@@ -486,7 +486,7 @@ sequenceDiagram
   Note over M2: Blob::seal(cert_M2) → DEK, capsule, enc_dek, nonce, payload, sender_cert, sender_sig
   M2->>S: POST /v1/blobs (request::sign)
   Note over S: RequestAuth::verify, verify_sender, sender_cert, membership
-  M5->>S: GET /v1/blobs/{id} (request::sign)
+  M5->>S: GET /v1/groups/ops/blobs/{id} (request::sign)
   Note over S: verify_kfrag(kfrag_M5) → reencrypt(capsule) → cfrag
   S-->>M5: GetBlobResponse
   Note over M5: verify_sender_cert → open_reencrypted → invoice.pdf
@@ -508,7 +508,7 @@ sequenceDiagram
    - Fetches `GET /v1/me`, which lists only its own groups. It verifies `GroupCert(ops)` and its
      own `MembershipCert`, and checks `gversion` against the highest it has seen. A rollback raises
      `Error::Rollback`.
-   - `Blob::seal(cert_M2, …)` creates a fresh DEK, `capsule + enc_dek` under `gpk_ops`, and the
+   - `Blob::seal("invoices/2026/12", cert_M2, …)` creates a fresh DEK, `capsule + enc_dek` under `gpk_ops`, and the
      AES-GCM payload with AAD `blob_id‖ops‖m2`, attaches `cert_M2`, then adds the hash and
      `sender_sig`.
    - It uploads with `request::sign` headers.
@@ -568,7 +568,7 @@ sequenceDiagram
 
 ## 13. Tests
 
-`cargo test -p cipherloop-core` runs 18 unit tests:
+`cargo test -p cipherloop-core` runs 19 unit tests:
 
 | Module | Tests |
 |---|---|
@@ -576,7 +576,7 @@ sequenceDiagram
 | `crypto` | AEAD rejects a wrong AAD; a kfrag is bound to its receiver, group and signer; seed derivation is deterministic and differs by label |
 | `manifest` | chain verification (wrong root key, wrong `prev_hash`, tampered field, skipped version, full chain); non-active members rejected |
 | `cert` | group and membership certificates: valid signature, wrong root, tampered version, key, group; `gversion_from = 0` rejected |
-| `blob` | sender certificate checks (wrong group certificate, older group version, other root, certificate swapped from another group, sealing with a mismatched key); round trip for member and recovery paths; unique capsule and payload per blob; another member's cfrag fails; another blob's cfrag fails; tampered payload, group and enc_dek are detected; a wrong sender key or wrong `gsk` fails |
+| `blob` | blob id rules (valid and invalid ids, length limit, `seal` and `verify_sender` reject bad ids); sender certificate checks (wrong group certificate, older group version, other root, certificate swapped from another group, sealing with a mismatched key); round trip for member and recovery paths; unique capsule and payload per blob; another member's cfrag fails; another blob's cfrag fails; tampered payload, group and enc_dek are detected; a wrong sender key or wrong `gsk` fails |
 | `enroll` | a swapped Umbral key breaks the self-signature |
 | `request` | method, path, query and body are all bound |
 | `sealed` | round trip; a wrong passphrase fails |

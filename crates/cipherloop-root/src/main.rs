@@ -14,7 +14,7 @@ use cipherloop_core::{
     manifest::MachineStatus,
     sealed::KdfParams,
 };
-use cipherloop_root::{BlobFilter, RootState, read_blobs_from_db, write_private};
+use cipherloop_root::{BlobFilter, RootState, read_blobs_from_db, recovered_path, write_private};
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
@@ -293,7 +293,11 @@ fn recover(st: &RootState, blobs: &[Blob], out: &Path) -> Result<()> {
     let mut ok = 0;
     for r in &results {
         if let Some(pt) = &r.plaintext {
-            write_private(&out.join(format!("{}.bin", r.blob_id)), pt)?;
+            let path = recovered_path(out, &r.group, &r.blob_id)?;
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            write_private(&path, pt)?;
             ok += 1;
         }
     }

@@ -43,6 +43,7 @@ flowchart LR
 | No group secret on members | Members hold only their own keys |
 | Minimal disclosure | A machine sees only its own groups; never other groups, member lists or the full manifest |
 | Clean removal and leave | The kfrag is deleted; old blobs become unreadable for that machine; nothing is re-encrypted |
+| Sender-chosen ids | Any path-like id such as `reports/2026/q4.pdf`, unique within its group; a duplicate gets 409 and nothing is ever overwritten |
 | Per-group history control | Newcomers can read older blobs only if the group allows it |
 | Tamper and rollback detection | Signed blobs with root-signed sender certificates, root-signed group certificates with per-group rollback checks, verified cfrags |
 | Disaster recovery | The root decrypts any blob offline, with no server or member needed |
@@ -87,8 +88,8 @@ cipherloop-root group add ops m1 m2
 cipherloop-root export --out v2.clu                # then: cipherloop-agent upload v2.clu --server …
 
 # machines
-id=$(cipherloop-agent put --group ops report.pdf)
-cipherloop-agent get "$id" -o report.pdf           # on any member of ops
+cipherloop-agent put --group ops --id reports/2026/q4.pdf report.pdf   # id chosen by the sender
+cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any member of ops
 ```
 
 ## Lifecycle
@@ -99,7 +100,7 @@ cipherloop-agent get "$id" -o report.pdf           # on any member of ops
 | Revoke a machine everywhere | `cipherloop-root machine revoke m2`, then `export` and upload |
 | Leave a group (by the member) | `cipherloop-agent leave ops` (immediate). Later, on the server host: `cipherloop-server leaves --out leaves.json`, then `cipherloop-root group apply-leaves leaves.json`, then `export` |
 | Change history sharing | `cipherloop-root group set-history ops on\|off`, then `export` and upload |
-| Disaster recovery | `cipherloop-server export --out blobs.clx`, then `cipherloop-root recover --in blobs.clx --out recovered/` (or `recover --db <copy of server db>`) |
+| Disaster recovery | `cipherloop-server export --out blobs.clx`, then `cipherloop-root recover --in blobs.clx --out recovered/` (or `recover --db <copy of server db>`), which writes `recovered/<group>/<id>.bin` |
 
 ## Operating notes
 
@@ -109,6 +110,7 @@ cipherloop-agent get "$id" -o report.pdf           # on any member of ops
 - **Machine keys:** set `CIPHERLOOP_AGENT_PASSPHRASE` at `init` to encrypt them at rest.
 - **Server backups:** a backup taken before a removal still contains that member's kfrag.
   Encrypt server backups and expire them.
+- **Blob ids are metadata:** the server sees them in plaintext, so don't put secrets in ids.
 - **Clocks:** machines must be within ±5 minutes of the server (request signatures).
 - **Status:** this is a reference implementation. Get an independent cryptographic review before
   production use.

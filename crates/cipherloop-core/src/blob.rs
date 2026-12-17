@@ -16,7 +16,7 @@ const D_PAYLOAD: &str = "cipherloop/v1/payload";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Blob {
-    /// 32 lowercase hex chars (16 random bytes), chosen by the sender.
+    /// Chosen by the sender; unique within `group` (see [`valid_blob_id`]).
     pub blob_id: String,
     pub group: String,
     pub sender_id: String,
@@ -65,11 +65,21 @@ pub struct BlobExport {
     pub blobs: Vec<Blob>,
 }
 
+/// Maximum length of a blob id in bytes.
+pub const MAX_BLOB_ID_LEN: usize = 200;
+
+/// Sender-chosen blob ids are path-like ASCII: 1-200 bytes of `[A-Za-z0-9._/-]`, case-sensitive,
+/// without a leading or trailing `/`, empty segments (`//`), or `.`/`..` segments. These rules make
+/// ids safe in URL paths without escaping and safe as relative file paths during recovery.
 pub fn valid_blob_id(id: &str) -> bool {
-    id.len() == 32
+    !id.is_empty()
+        && id.len() <= MAX_BLOB_ID_LEN
         && id
             .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'/'))
+        && id
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 fn payload_aad(blob_id: &str, group: &str, sender: &str) -> Vec<u8> {
@@ -95,6 +105,7 @@ impl Blob {
     /// Encrypts `data` for the certificate's group with a fresh DEK and signs it as the
     /// certificate's machine.
     pub fn seal(
+        blob_id: &str,
         sender_cert: &MembershipCert,
         sender_sk: &Ed25519SigningKey,
         gpk: &UmbralPublicKey,
@@ -106,7 +117,10 @@ impl Blob {
             ));
         }
         let (sender_id, group) = (sender_cert.machine_id.as_str(), sender_cert.group.as_str());
-        let blob_id = hex::encode(crypto::random_bytes::<16>());
+        if !valid_blob_id(blob_id) {
+            return Err(invalid(format!("invalid blob id {blob_id:?}")));
+        }
+        let blob_id = blob_id.to_owned();
         let dek = Zeroizing::new(crypto::random_bytes::<32>());
         let (capsule, enc_dek) = umbral_pre::encrypt(gpk, dek.as_slice())
             .map_err(|e| Error::Crypto(format!("umbral encrypt: {e}")))?;
@@ -251,7 +265,7 @@ mod tests {
     }
 
     fn seal(f: &Fixture, data: &[u8]) -> Blob {
-        Blob::seal(&f.cert, &f.sender, &f.gpk, data).unwrap()
+        Blob::seal("reports/2026/q4.pdf", &f.cert, &f.sender, &f.gpk, data).unwrap()
     }
 
     fn group_cert(f: &Fixture, group: &str, gversion: u64) -> GroupCert {
@@ -265,6 +279,46 @@ mod tests {
         };
         c.sign(&f.root);
         c
+    }
+
+    #[test]
+    fn blob_id_rules() {
+        for ok in [
+            "a",
+            "Invoice-7",
+            "reports/2026/q4.pdf",
+            "a_b.c-d",
+            "x/...",
+            ".hidden",
+        ] {
+            assert!(valid_blob_id(ok), "{ok} should be valid");
+        }
+        let long = "a".repeat(MAX_BLOB_ID_LEN + 1);
+        for bad in [
+            "",
+            "/a",
+            "a/",
+            "a//b",
+            "./a",
+            "a/../b",
+            "..",
+            "a b",
+            "a%2Fb",
+            "a?b",
+            "é",
+            long.as_str(),
+        ] {
+            assert!(!valid_blob_id(bad), "{bad:?} should be invalid");
+        }
+        assert!(valid_blob_id(&"a".repeat(MAX_BLOB_ID_LEN)));
+        let f = fixture();
+        assert!(Blob::seal("a//b", &f.cert, &f.sender, &f.gpk, b"x").is_err());
+        let mut b = seal(&f, b"x");
+        b.blob_id = "../escape".into();
+        assert!(
+            b.verify_sender(&f.sender.verifying_key().to_bytes())
+                .is_err()
+        );
     }
 
     #[test]
@@ -305,7 +359,7 @@ mod tests {
                 .verify_sender_cert(&rpk, &group_cert(&f, "ops", 1))
                 .is_err()
         );
-        let billing_blob = Blob::seal(&billing, &f.sender, &f.gpk, b"x").unwrap();
+        let billing_blob = Blob::seal("x", &billing, &f.sender, &f.gpk, b"x").unwrap();
         assert!(
             billing_blob
                 .verify_sender_cert(&rpk, &group_cert(&f, "ops", 1))
@@ -313,7 +367,7 @@ mod tests {
         );
 
         // Sealing with a key that does not match the certificate is refused.
-        assert!(Blob::seal(&f.cert, &ed25519_generate(), &f.gpk, b"x").is_err());
+        assert!(Blob::seal("x", &f.cert, &ed25519_generate(), &f.gpk, b"x").is_err());
     }
 
     fn cfrag_for(f: &Fixture, blob: &Blob, reader: &UmbralSecretKey) -> Vec<u8> {
