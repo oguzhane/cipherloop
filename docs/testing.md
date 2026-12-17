@@ -92,7 +92,8 @@ async fn removed_member_loses_access() {
 ## CLI smoke test
 
 `scripts/e2e-cli.sh` builds the binaries and drives a full ceremony in a temporary directory:
-root init, server start on a free port, enroll three machines, group setup, put/get, a duplicate
+master root seed generation with dice (too few rolls, no overwrite, checking a copy against
+`root.pub`, conflicting options), root init from that seed, server start on a free port, enroll three machines, group setup, put/get, a duplicate
 id (409), an invalid id, leave, server leave export, root apply-leaves, a stale package (409),
 the local kfrag database (lost, then reissued by the root), recovery from an export and from
 the database, and a lost root state (master root seed check, restore from the seed and a database

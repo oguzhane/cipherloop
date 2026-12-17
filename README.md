@@ -73,7 +73,10 @@ scripts/e2e-cli.sh            # smoke test of the real binaries
 
 ```sh
 # air-gapped root
-cipherloop-root init                               # creates root.clr (encrypted) + root.pub, prints the master root seed
+cipherloop-root master-seed generate --extra-entropy dice --out seed.txt   # seed + root.pub; type 100 dice rolls
+cipherloop-root master-seed check --root-pub root.pub                      # verify your written copy
+cipherloop-root init --master-seed-file seed.txt   # creates root.clr (encrypted) from the seed
+# (or just `cipherloop-root init`, which generates and prints a seed in one step)
 cipherloop-root export --out v1.clu                # genesis manifest
 
 # server host
@@ -110,7 +113,8 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
 
 - **TLS:** the server speaks plain HTTP. Put a TLS-terminating proxy in front of it.
 - **Root secrets:** every root key (root signing key, kfrag signing key, one group key per
-  group) is derived from the **master root seed** that `init` prints once. Write it down and
+  group) is derived from the **master root seed**, made by `master-seed generate` or `init`
+  (optionally mixing in your own dice rolls with `--extra-entropy dice`). Write it down and
   keep at least two offline copies; this single backup also covers groups created later.
   `cipherloop-root master-seed check` verifies a copy, and `master-seed show` prints it again.
   `root.clr` is an encrypted working copy that `cipherloop-root restore` can rebuild. Anyone with

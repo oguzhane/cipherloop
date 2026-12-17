@@ -15,10 +15,11 @@ use cipherloop_core::{
     sealed::KdfParams,
 };
 use cipherloop_root::{
-    BlobFilter, MasterSeed, RootState, parse_master_seed, read_blobs_from_db,
+    BlobFilter, MIN_DICE_ROLLS, MIN_TEXT_CHARS, MasterSeed, RootState, generate_master_seed,
+    parse_dice_entropy, parse_master_seed, parse_text_entropy, read_blobs_from_db,
     read_manifests_from_db, recovered_path, write_private,
 };
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -47,9 +48,15 @@ enum Cmd {
     Init {
         #[arg(long, default_value = "root.pub")]
         root_pub_out: PathBuf,
-        /// Write the master root seed to this file instead of printing it.
-        #[arg(long)]
+        /// Write the new master root seed to this file instead of printing it.
+        #[arg(long, conflicts_with = "master_seed_file")]
         master_seed_out: Option<PathBuf>,
+        /// Use an existing master root seed (from `master-seed generate`) instead of a new one.
+        #[arg(long, conflicts_with = "extra_entropy")]
+        master_seed_file: Option<PathBuf>,
+        /// Mix your own randomness, read from stdin, into the new seed.
+        #[arg(long, value_enum)]
+        extra_entropy: Option<Entropy>,
     },
     /// Rebuild a lost root state from the master root seed and the signed manifests.
     Restore {
@@ -104,6 +111,18 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum SeedCmd {
+    /// Generate a new master root seed without creating a root state.
+    Generate {
+        /// Write the seed to this file instead of printing it.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Where to write the root public key that this seed produces.
+        #[arg(long, default_value = "root.pub")]
+        root_pub_out: PathBuf,
+        /// Mix your own randomness, read from stdin, into the seed.
+        #[arg(long, value_enum)]
+        extra_entropy: Option<Entropy>,
+    },
     /// Print the master root seed, to make another backup copy.
     Show,
     /// Check that a backup copy of the master root seed is correct.
@@ -111,7 +130,19 @@ enum SeedCmd {
         /// Read the copy from this file instead of prompting.
         #[arg(long)]
         master_seed_file: Option<PathBuf>,
+        /// Check against this root public key instead of the root state (no passphrase needed).
+        #[arg(long)]
+        root_pub: Option<PathBuf>,
     },
+}
+
+/// Extra entropy mixed into the OS randomness when generating a master root seed.
+#[derive(Clone, Copy, ValueEnum)]
+enum Entropy {
+    /// At least 100 rolls of a six-sided die (1-6), separated by spaces or commas.
+    Dice,
+    /// At least 100 characters of random keyboard typing.
+    Text,
 }
 
 #[derive(Subcommand)]
@@ -180,6 +211,60 @@ fn read_master_seed(file: Option<&Path>) -> Result<MasterSeed> {
     parse_master_seed(&text)
 }
 
+/// Reads extra entropy from stdin until an empty line or end of input.
+fn read_extra_entropy(kind: Entropy) -> Result<Zeroizing<Vec<u8>>> {
+    match kind {
+        Entropy::Dice => eprintln!(
+            "Roll a six-sided die and enter at least {MIN_DICE_ROLLS} results (1-6). \
+             Finish with an empty line:"
+        ),
+        Entropy::Text => eprintln!(
+            "Type at least {MIN_TEXT_CHARS} random characters. Finish with an empty line:"
+        ),
+    }
+    let mut input = Zeroizing::new(String::new());
+    let stdin = io::stdin();
+    let mut stdin = stdin.lock();
+    loop {
+        let mut line = Zeroizing::new(String::new());
+        if stdin.read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        input.push_str(&line);
+    }
+    match kind {
+        Entropy::Dice => {
+            let rolls = parse_dice_entropy(&input)?;
+            eprintln!(
+                "mixed {} dice rolls (about {:.0} bits) into the OS randomness",
+                rolls.len(),
+                rolls.len() as f64 * 6f64.log2()
+            );
+            Ok(rolls)
+        }
+        Entropy::Text => {
+            let text = parse_text_entropy(&input)?;
+            eprintln!(
+                "mixed your typing into the OS randomness (a supplement: its strength can't be \
+                 measured)"
+            );
+            Ok(text)
+        }
+    }
+}
+
+fn new_master_seed(extra: Option<Entropy>) -> Result<MasterSeed> {
+    let user = extra.map(read_extra_entropy).transpose()?;
+    Ok(generate_master_seed(user.as_deref().map(Vec::as_slice)))
+}
+
+fn read_root_pub(path: &Path) -> Result<String> {
+    Ok(fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .trim()
+        .to_owned())
+}
+
 const SEED_WARNING: &str = "This master root seed is the only backup of every root key, including \
 the keys of groups created later. Keep at least two offline copies (paper or a safe). Anyone who \
 has it can read every blob and act as the root.";
@@ -202,9 +287,56 @@ fn confirm(prompt: &str) -> Result<bool> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::MasterSeed(SeedCmd::Generate {
+        out,
+        root_pub_out,
+        extra_entropy,
+    }) = &cli.cmd
+    {
+        for p in out.iter().chain([root_pub_out]) {
+            ensure!(!p.exists(), "{} already exists", p.display());
+        }
+        let seed = new_master_seed(*extra_entropy)?;
+        let st = RootState::from_master_seed(&seed);
+        let root_pk = hex::encode(st.root_public_key());
+        fs::write(root_pub_out, format!("{root_pk}\n"))?;
+        match out {
+            Some(p) => {
+                write_private(p, format!("{}\n", *st.master_seed_text()).as_bytes())?;
+                println!("master root seed written to {}", p.display());
+            }
+            None => println!("master root seed: {}", *st.master_seed_text()),
+        }
+        println!(
+            "root public key: {root_pk} (written to {})",
+            root_pub_out.display()
+        );
+        println!("{SEED_WARNING}\n");
+        println!(
+            "next: `master-seed check --root-pub` a written copy, then `init --master-seed-file`"
+        );
+        return Ok(());
+    }
+    if let Cmd::MasterSeed(SeedCmd::Check {
+        master_seed_file,
+        root_pub: Some(root_pub),
+    }) = &cli.cmd
+    {
+        let seed = read_master_seed(master_seed_file.as_deref())?;
+        let root_pk = hex::encode(RootState::from_master_seed(&seed).root_public_key());
+        ensure!(
+            root_pk == read_root_pub(root_pub)?,
+            "this seed does NOT produce the root public key in {}",
+            root_pub.display()
+        );
+        println!("ok: the copy produces root public key {root_pk}");
+        return Ok(());
+    }
     if let Cmd::Init {
         root_pub_out,
         master_seed_out,
+        master_seed_file,
+        extra_entropy,
     } = &cli.cmd
     {
         ensure!(
@@ -212,8 +344,12 @@ fn main() -> Result<()> {
             "{} already exists",
             cli.state.display()
         );
+        let seed = match master_seed_file {
+            Some(p) => read_master_seed(Some(p))?,
+            None => new_master_seed(*extra_entropy)?,
+        };
         let pass = passphrase(&cli, true)?;
-        let st = RootState::init();
+        let st = RootState::from_master_seed(&seed);
         st.save(&cli.state, pass.as_bytes(), kdf(&cli))?;
         fs::write(
             root_pub_out,
@@ -221,14 +357,18 @@ fn main() -> Result<()> {
         )?;
         println!("root state: {}", cli.state.display());
         println!("root public key: {}", hex::encode(st.root_public_key()));
-        match master_seed_out {
-            Some(p) => {
+        match (master_seed_file, master_seed_out) {
+            (Some(p), _) => println!("master root seed: from {}", p.display()),
+            (None, Some(p)) => {
                 write_private(p, format!("{}\n", *st.master_seed_text()).as_bytes())?;
                 println!("master root seed written to {}", p.display());
+                println!("{SEED_WARNING}\n");
             }
-            None => println!("\nmaster root seed: {}", *st.master_seed_text()),
+            (None, None) => {
+                println!("\nmaster root seed: {}", *st.master_seed_text());
+                println!("{SEED_WARNING}\n");
+            }
         }
-        println!("{SEED_WARNING}\n");
         println!("next: run `export` to create the genesis manifest (v1)");
         return Ok(());
     }
@@ -257,10 +397,8 @@ fn main() -> Result<()> {
         let seed = read_master_seed(master_seed_file.as_deref())?;
         let st = RootState::restore(&seed, &manifests)?;
         if let Some(p) = root_pub {
-            let pinned =
-                fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
             ensure!(
-                pinned.trim() == hex::encode(st.root_public_key()),
+                read_root_pub(p)? == hex::encode(st.root_public_key()),
                 "the master root seed does not produce the root public key in {}",
                 p.display()
             );
@@ -293,7 +431,10 @@ fn main() -> Result<()> {
             println!("master root seed: {}", *st.master_seed_text());
             println!("{SEED_WARNING}");
         }
-        Cmd::MasterSeed(SeedCmd::Check { master_seed_file }) => {
+        Cmd::MasterSeed(SeedCmd::Generate { .. }) => unreachable!(),
+        Cmd::MasterSeed(SeedCmd::Check {
+            master_seed_file, ..
+        }) => {
             dirty = false;
             let seed = read_master_seed(master_seed_file.as_deref())?;
             ensure!(

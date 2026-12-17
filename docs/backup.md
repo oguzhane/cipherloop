@@ -130,9 +130,18 @@ kfrags: `cipherloop-root recover --db restored/server.db --out recovered/`.
 ## The root state
 
 Litestream backs up the server only. The root needs one backup, made once: the **master root
-seed** that `cipherloop-root init` prints (or writes with `--master-seed-out`). Every root key is
-derived from it, including the keys of groups created later, so the backup never goes stale.
-Check a written copy with `cipherloop-root master-seed check`.
+seed**. Every root key is derived from it, including the keys of groups created later, so the
+backup never goes stale. A typical ceremony on the air-gapped host:
+
+```sh
+cipherloop-root master-seed generate --extra-entropy dice --out seed.txt  # also writes root.pub
+# write the seed on paper (two copies), then type one copy back in to verify it:
+cipherloop-root master-seed check --root-pub root.pub
+cipherloop-root init --master-seed-file seed.txt                          # then shred seed.txt
+```
+
+`cipherloop-root init` alone also works: it generates the seed and prints it (or writes it with
+`--master-seed-out`). Check a written copy later with `cipherloop-root master-seed check`.
 
 If `root.clr` or its passphrase is lost:
 

@@ -60,10 +60,24 @@ stop_server() {
   SERVER_PID=""
 }
 
-step "root: init and genesis"
-"${ROOT[@]}" init --master-seed-out seed.txt >/dev/null
-expect_out "copy matches" "${ROOT[@]}" master-seed check --master-seed-file seed.txt
+step "root: generate the master root seed (with dice), check it, init and genesis"
+DICE="$(for _ in $(seq 1 100); do printf '%s ' $((RANDOM % 6 + 1)); done)"
+expect_fail_with "at least 100 dice rolls" \
+  "${ROOT[@]}" master-seed generate --extra-entropy dice --root-pub-out short.pub <<<"1 2 3"
+[ ! -e short.pub ] || fail "a failed generate must not write files"
+printf '%s\n\n' "$DICE" | "${ROOT[@]}" master-seed generate --extra-entropy dice --out seed.txt >/dev/null
+expect_fail_with "already exists" "${ROOT[@]}" master-seed generate --out seed.txt --root-pub-out other.pub
+expect_out "copy produces root public key" \
+  "${ROOT[@]}" master-seed check --master-seed-file seed.txt --root-pub root.pub
 echo "$(printf 'ab%.0s' $(seq 1 32))" > wrong-seed.txt
+expect_fail_with "does NOT produce the root public key" \
+  "${ROOT[@]}" master-seed check --master-seed-file wrong-seed.txt --root-pub root.pub
+expect_fail_with "cannot be used with" \
+  "${ROOT[@]}" init --master-seed-file seed.txt --extra-entropy dice
+cp root.pub generated.pub
+"${ROOT[@]}" init --master-seed-file seed.txt >/dev/null
+cmp root.pub generated.pub || fail "init must produce the root public key that generate printed"
+expect_out "copy matches" "${ROOT[@]}" master-seed check --master-seed-file seed.txt
 expect_fail_with "NOT the master root seed" "${ROOT[@]}" master-seed check --master-seed-file wrong-seed.txt
 "${ROOT[@]}" export --out v1.clu
 

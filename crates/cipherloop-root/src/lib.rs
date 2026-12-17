@@ -583,6 +583,66 @@ fn is_legacy_state(json: &[u8]) -> bool {
     serde_json::from_slice::<Legacy>(json).is_ok()
 }
 
+/// Domain tag of the seed mixing hash.
+const D_MASTER_SEED: &str = "cipherloop/v1/master-seed";
+/// Minimum dice rolls: 100 × log2(6) ≈ 258 bits, enough for a full-strength seed on their own.
+pub const MIN_DICE_ROLLS: usize = 100;
+/// Minimum length of typed extra entropy (its strength can't be measured).
+pub const MIN_TEXT_CHARS: usize = 100;
+
+/// Mixes user-supplied entropy into OS randomness:
+/// `SHA-256(Enc("cipherloop/v1/master-seed", os, user))`. The result is at least as strong as
+/// the stronger of the two inputs, so good dice rescue a bad RNG and vice versa.
+pub fn mix_master_seed(os: &[u8; MASTER_SEED_LEN], user: &[u8]) -> MasterSeed {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for field in [D_MASTER_SEED.as_bytes(), os.as_slice(), user] {
+        h.update((field.len() as u32).to_be_bytes());
+        h.update(field);
+    }
+    let mut seed = Zeroizing::new([0u8; MASTER_SEED_LEN]);
+    seed.copy_from_slice(&h.finalize());
+    seed
+}
+
+/// A new master root seed from the OS RNG, optionally mixed with user entropy.
+pub fn generate_master_seed(extra: Option<&[u8]>) -> MasterSeed {
+    let os = Zeroizing::new(crypto::random_bytes::<MASTER_SEED_LEN>());
+    match extra {
+        None => os,
+        Some(user) => mix_master_seed(&os, user),
+    }
+}
+
+/// Dice rolls (`1`-`6`) as entropy. Whitespace and commas are ignored; anything else is an
+/// error. Returns the rolls as ASCII digits.
+pub fn parse_dice_entropy(input: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let mut rolls = Zeroizing::new(Vec::with_capacity(input.len()));
+    for c in input.chars() {
+        match c {
+            '1'..='6' => rolls.push(c as u8),
+            c if c.is_whitespace() || c == ',' => {}
+            _ => bail!("dice rolls may only contain 1-6 (separated by spaces or commas)"),
+        }
+    }
+    ensure!(
+        rolls.len() >= MIN_DICE_ROLLS,
+        "need at least {MIN_DICE_ROLLS} dice rolls, got {}",
+        rolls.len()
+    );
+    Ok(rolls)
+}
+
+/// Random keyboard typing as entropy: at least `MIN_TEXT_CHARS` non-whitespace characters.
+pub fn parse_text_entropy(input: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let n = input.chars().filter(|c| !c.is_whitespace()).count();
+    ensure!(
+        n >= MIN_TEXT_CHARS,
+        "need at least {MIN_TEXT_CHARS} characters of random typing, got {n}"
+    );
+    Ok(Zeroizing::new(input.as_bytes().to_vec()))
+}
+
 /// Lowercase hex in eight groups of eight characters, easy to copy by hand.
 pub fn format_master_seed(seed: &[u8; MASTER_SEED_LEN]) -> Zeroizing<String> {
     let hex = Zeroizing::new(hex::encode(seed));
@@ -997,6 +1057,33 @@ mod tests {
         assert_eq!(*parse_master_seed(&messy).unwrap(), *s);
         assert!(parse_master_seed(&text[..70]).is_err());
         assert!(parse_master_seed(&"g".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn mixing_binds_both_inputs() {
+        let os = [9u8; MASTER_SEED_LEN];
+        let a = mix_master_seed(&os, b"123456");
+        assert_eq!(*a, *mix_master_seed(&os, b"123456"), "deterministic");
+        assert_ne!(*a, *mix_master_seed(&os, b"123455"));
+        assert_ne!(*a, *mix_master_seed(&[8; MASTER_SEED_LEN], b"123456"));
+        assert_ne!(*a, os, "mixing changes the OS seed");
+        // The OS randomness is always part of a generated seed.
+        let dice = b"1".repeat(MIN_DICE_ROLLS);
+        assert_ne!(
+            *generate_master_seed(Some(&dice)),
+            *generate_master_seed(Some(&dice))
+        );
+    }
+
+    #[test]
+    fn entropy_input_limits() {
+        let ok = "1 2 3 4 5 6,".repeat(17); // 102 rolls
+        assert_eq!(parse_dice_entropy(&ok).unwrap().len(), 102);
+        assert!(parse_dice_entropy(&"6".repeat(MIN_DICE_ROLLS - 1)).is_err());
+        assert!(parse_dice_entropy(&format!("{ok}7")).is_err());
+        assert!(parse_dice_entropy(&format!("{ok}x")).is_err());
+        assert!(parse_text_entropy(&"q w".repeat(50)).is_ok());
+        assert!(parse_text_entropy(&"q ".repeat(99)).is_err());
     }
 
     #[test]

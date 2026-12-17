@@ -51,6 +51,17 @@ flowchart TD
 - Machine Umbral keys are derived the same way from the machine's own seed, with the label
   `cipherloop/v1/machine`.
 
+**Generating the master root seed.** `cipherloop-root init` or `master-seed generate` draws 32
+bytes from the OS RNG. With `--extra-entropy dice|text`, the operator's own randomness is mixed in:
+`seed = SHA-256(Enc("cipherloop/v1/master-seed", os_random, user_entropy))`.
+- The OS RNG is always used, so the seed is at least as strong as the stronger source: good dice
+  protect against a weak or backdoored RNG, and a good RNG against bad dice.
+- Dice need at least 100 rolls (100 × log2 6 ≈ 258 bits, a full-strength seed on their own).
+  Typed text needs at least 100 characters; its strength can't be measured, so it only adds to
+  the RNG.
+- `master-seed generate` creates no state. It writes the seed and the `root.pub` it produces, so
+  a written copy can be checked (`master-seed check --root-pub`) before `init --master-seed-file`.
+
 ## 3. Cryptography
 
 | Purpose | Primitive |
