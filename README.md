@@ -69,6 +69,9 @@ cargo e2e                     # end-to-end suite only (~1 s)
 scripts/e2e-cli.sh            # smoke test of the real binaries
 ```
 
+Prebuilt binaries (Linux x86_64 and arm64, macOS arm64): run the **Build** workflow from the
+GitHub Actions tab (*Run workflow*), then download the `.tar.gz` artifacts from the run page.
+
 ## Quickstart
 
 ```sh

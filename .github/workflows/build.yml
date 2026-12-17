@@ -1,0 +1,58 @@
+name: Build
+
+# Manual build: Actions → Build → Run workflow (pick a branch or tag).
+# Each platform's binaries are uploaded as a downloadable workflow artifact. Nothing is released.
+
+on:
+  workflow_dispatch:
+    inputs:
+      retention-days:
+        description: Days to keep the artifacts
+        type: number
+        default: 14
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+          - name: macos-arm64
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}
+      - name: Build
+        run: cargo build --release --locked --workspace --bins
+      - name: Package
+        id: package
+        run: |
+          set -euo pipefail
+          DIR="cipherloop-$(git rev-parse --short HEAD)-${{ matrix.name }}"
+          mkdir -p "dist/$DIR"
+          cp target/release/cipherloop-agent target/release/cipherloop-root target/release/cipherloop-server "dist/$DIR/"
+          cp -R deploy "dist/$DIR/"
+          cp README.md "dist/$DIR/"
+          tar -czf "dist/$DIR.tar.gz" -C dist "$DIR"
+          (cd dist && shasum -a 256 "$DIR.tar.gz" > "$DIR.tar.gz.sha256")
+          echo "name=$DIR" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            dist/${{ steps.package.outputs.name }}.tar.gz
+            dist/${{ steps.package.outputs.name }}.tar.gz.sha256
+          retention-days: ${{ inputs.retention-days }}
+          if-no-files-found: error
