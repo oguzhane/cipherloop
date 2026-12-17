@@ -776,7 +776,7 @@ what.
 
 ## 14. Tests
 
-Server behaviour is exercised end to end in `crates/cipherloop-agent/tests/e2e.rs`, which starts
+Server behaviour is exercised end to end in `crates/cipherloop-agent/tests/e2e/` (see [`testing.md`](testing.md)), which starts
 `router()` in-process on a random port with a temporary SQLite file.
 
 | Scenario | Verifies |

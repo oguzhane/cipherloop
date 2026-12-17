@@ -64,7 +64,9 @@ See the [security model](docs/spec.md#7-security-model) for the full list.
 
 ```sh
 cargo build --release
-cargo test --workspace
+cargo test --workspace        # unit + in-process end-to-end tests
+cargo e2e                     # end-to-end suite only (~1 s)
+scripts/e2e-cli.sh            # smoke test of the real binaries
 ```
 
 ## Quickstart
@@ -123,3 +125,4 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
 | [`docs/core-architecture.md`](docs/core-architecture.md) | core crate design, every cryptographic term, glossary |
 | [`docs/server-architecture.md`](docs/server-architecture.md) | server internals, storage, wire format |
 | [`docs/agent-architecture.md`](docs/agent-architecture.md) | machine agent: keys, verification, operations, CLI |
+| [`docs/testing.md`](docs/testing.md) | test layers, the end-to-end harness, conventions, CLI smoke test |

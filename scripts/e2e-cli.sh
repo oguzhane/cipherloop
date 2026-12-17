@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# CLI smoke test: drives the real binaries (root, server, agent) through a full ceremony.
+# Complements the in-process suite (crates/cipherloop-agent/tests/e2e) by covering argument
+# parsing, file formats and process boundaries.
+#
+# Usage: scripts/e2e-cli.sh            (builds debug binaries first)
+#        BIN_DIR=target/release scripts/e2e-cli.sh   (use prebuilt binaries)
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "${BIN_DIR:-}" ]; then
+  cargo build --quiet --workspace --manifest-path "$ROOT_DIR/Cargo.toml"
+  BIN_DIR="$ROOT_DIR/target/debug"
+fi
+BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+PORT="${PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}"
+URL="http://127.0.0.1:$PORT"
+
+WORK="$(mktemp -d)"
+SERVER_PID=""
+cleanup() {
+  if [ -n "$SERVER_PID" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+cd "$WORK"
+
+AGENT="$BIN_DIR/cipherloop-agent"
+SERVER="$BIN_DIR/cipherloop-server"
+echo "smoke test passphrase" > pass
+ROOT=("$BIN_DIR/cipherloop-root" --state root.clr --passphrase-file pass --insecure-fast-kdf)
+
+step() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; [ -f server.log ] && sed 's/^/  server: /' server.log >&2; exit 1; }
+expect_fail() { if "$@" >out.txt 2>&1; then fail "expected failure: $*"; fi; cat out.txt; }
+# expect_fail_with PATTERN CMD...: the command must fail and its output must contain PATTERN.
+expect_fail_with() {
+  local pattern="$1"; shift
+  local out; out="$(expect_fail "$@")"
+  case "$out" in *"$pattern"*) echo "$out" ;; *) fail "expected '$pattern' from: $* (got: $out)" ;; esac
+}
+expect_out() {
+  local pattern="$1"; shift
+  local out; out="$("$@")"
+  case "$out" in *"$pattern"*) echo "$out" ;; *) fail "expected '$pattern' from: $* (got: $out)" ;; esac
+}
+expect_eq() { [ "$1" = "$2" ] || fail "expected '$2', got '$1'"; }
+
+step "root: init and genesis"
+"${ROOT[@]}" init >/dev/null
+"${ROOT[@]}" export --out v1.clu
+
+step "server: start on $URL"
+"$SERVER" serve --bind "127.0.0.1:$PORT" --db server.db --root-pub root.pub >server.log 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 50); do curl -fs "$URL/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+curl -fs "$URL/v1/health" >/dev/null || fail "server did not start"
+"$AGENT" upload v1.clu --server "$URL"
+
+step "machines: init and enroll"
+for m in m1 m2 m3; do
+  "$AGENT" --home "$m" init --id "$m" --server "$URL" --root-pub root.pub --out "enroll-$m.req" >/dev/null
+  "${ROOT[@]}" machine enroll "enroll-$m.req" --yes >/dev/null
+done
+"${ROOT[@]}" group create ops --share-history
+"${ROOT[@]}" group add ops m1 m2
+"${ROOT[@]}" export --out v2.clu
+"$AGENT" upload v2.clu --server "$URL"
+expect_eq "$("$AGENT" --home m1 groups | cut -f1)" "ops"
+expect_eq "$("$AGENT" --home m3 groups)" ""
+
+step "put / get"
+printf 'quarterly numbers\n' > q4.txt
+expect_eq "$("$AGENT" --home m1 put --group ops --id reports/q4.txt q4.txt)" "reports/q4.txt"
+"$AGENT" --home m2 get --group ops reports/q4.txt -o got.txt
+cmp q4.txt got.txt || fail "decrypted content differs"
+expect_eq "$("$AGENT" --home m2 ls --group ops | cut -f2)" "reports/q4.txt"
+expect_fail_with "404" "$AGENT" --home m3 get --group ops reports/q4.txt
+expect_fail_with "409" "$AGENT" --home m2 put --group ops --id reports/q4.txt q4.txt
+expect_fail_with "invalid blob id" "$AGENT" --home m1 put --group ops --id 'bad//id' q4.txt
+
+step "leave"
+"$AGENT" --home m2 leave ops
+expect_fail_with "404" "$AGENT" --home m2 get --group ops reports/q4.txt
+"$SERVER" leaves --db server.db --out leaves.json
+expect_out "ops m2 removed" "${ROOT[@]}" group apply-leaves leaves.json
+"${ROOT[@]}" export --out v3.clu
+"$AGENT" upload v3.clu --server "$URL"
+expect_fail_with "409" "$AGENT" upload v2.clu --server "$URL"
+
+step "disaster recovery"
+"$SERVER" export --db server.db --out blobs.clx
+"${ROOT[@]}" recover --in blobs.clx --out recovered
+cmp q4.txt recovered/ops/reports/q4.txt.bin || fail "recovered content differs"
+"${ROOT[@]}" recover --db server.db --group ops --out recovered-db
+cmp q4.txt recovered-db/ops/reports/q4.txt.bin || fail "recovered (db) content differs"
+
+printf '\nCLI smoke test passed\n'

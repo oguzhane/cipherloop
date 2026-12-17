@@ -76,7 +76,7 @@ flowchart TB
 |---|---|
 | `src/lib.rs` | `Identity`, `LocalState`, `SeenGroup`, `HttpError`, `http_status`, `Opened`, `Agent`, `upload_update`, `write_private`, `parse_root_pub` |
 | `src/main.rs` | the `cipherloop-agent` CLI (clap) built on the library |
-| `tests/e2e.rs` | end-to-end tests: in-process server, root library, several agents |
+| `tests/e2e/` | end-to-end suite: in-process server, root library, several agents (see [`testing.md`](testing.md)) |
 
 **Dependencies:**
 - **Protocol and crypto:** `cipherloop-core`.
@@ -395,7 +395,7 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf
 
 ## 12. Tests
 
-`crates/cipherloop-agent/tests/e2e.rs` drives real agents against an in-process server, with
+`crates/cipherloop-agent/tests/e2e/` (see [`testing.md`](testing.md)) drives real agents against an in-process server, with
 `cipherloop-root` acting as the air-gapped root.
 
 | Scenario | Agent behaviour verified |

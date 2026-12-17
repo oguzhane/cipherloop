@@ -582,7 +582,7 @@ sequenceDiagram
 | `sealed` | round trip; a wrong passphrase fails |
 
 End-to-end behaviour (revocation, history policy, rollback, recovery) is covered in
-`crates/cipherloop-agent/tests/e2e.rs`.
+`crates/cipherloop-agent/tests/e2e/` (see [`testing.md`](testing.md)).
 
 ---
 
