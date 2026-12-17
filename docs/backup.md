@@ -127,6 +127,28 @@ Never list `server-kfrags.db` or `server-nonces.db`.
 The root can also decrypt every blob straight from a restored file, with no server and no
 kfrags: `cipherloop-root recover --db restored/server.db --out recovered/`.
 
+## The root state
+
+Litestream backs up the server only. The root needs one backup, made once: the **master root
+seed** that `cipherloop-root init` prints (or writes with `--master-seed-out`). Every root key is
+derived from it, including the keys of groups created later, so the backup never goes stale.
+Check a written copy with `cipherloop-root master-seed check`.
+
+If `root.clr` or its passphrase is lost:
+
+1. Get the newest manifests: a copy of `server.db` (the live one, or a restored one), or the
+   newest update package written by `export`.
+2. On the air-gapped host, run
+   `cipherloop-root restore --db server-copy.db --root-pub root.pub` (or `--package vN.clu`),
+   then enter the seed and a new passphrase. The restore verifies the manifest chain, the kfrag
+   signing key and every group key against the seed, then rebuilds machines, groups and the
+   current manifest.
+3. Changes that were never exported are lost; redo them. Leave requests applied before the
+   newest manifest are already in it; re-export pending ones with `cipherloop-server leaves`.
+
+If the manifests come from an older backup, the restored root is behind the live server and
+the server rejects its next export. Restore again from the live database.
+
 ## Verification
 
 `scripts/litestream-check.sh` runs the real Litestream binary with a local file replica. It

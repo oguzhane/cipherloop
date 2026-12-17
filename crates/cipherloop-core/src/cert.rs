@@ -25,9 +25,9 @@ pub struct GroupCert {
     pub gversion: u64,
     #[serde(with = "b64")]
     pub gpk: Vec<u8>,
-    /// Root signer key used to verify cfrags for this group.
+    /// Kfrag signing key used to verify cfrags for this group.
     #[serde(with = "b64")]
-    pub root_umbral_verifying_pk: Vec<u8>,
+    pub kfrag_signing_pk: Vec<u8>,
     pub issued_at: u64,
     #[serde(with = "b64")]
     pub root_sig: [u8; 64],
@@ -39,7 +39,7 @@ impl GroupCert {
         e.str(&self.group)
             .u64(self.gversion)
             .bytes(&self.gpk)
-            .bytes(&self.root_umbral_verifying_pk)
+            .bytes(&self.kfrag_signing_pk)
             .u64(self.issued_at);
         e.finish()
     }
@@ -57,7 +57,7 @@ impl GroupCert {
             return Err(invalid("malformed group certificate"));
         }
         crypto::umbral_pk_from(&self.gpk)?;
-        crypto::umbral_pk_from(&self.root_umbral_verifying_pk)?;
+        crypto::umbral_pk_from(&self.kfrag_signing_pk)?;
         crypto::ed25519_verify(root_pk, &self.signing_bytes(), &self.root_sig, "group cert")
     }
 }
@@ -131,7 +131,7 @@ mod tests {
             group: "ops".into(),
             gversion: 3,
             gpk: umbral_pk_bytes(&UmbralSecretKey::random().public_key()),
-            root_umbral_verifying_pk: umbral_pk_bytes(&UmbralSecretKey::random().public_key()),
+            kfrag_signing_pk: umbral_pk_bytes(&UmbralSecretKey::random().public_key()),
             issued_at: 10,
             root_sig: [0; 64],
         };

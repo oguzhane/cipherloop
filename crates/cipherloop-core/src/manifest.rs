@@ -54,7 +54,7 @@ pub struct Manifest {
     pub prev_hash: [u8; 32],
     pub created_at: u64,
     #[serde(with = "b64")]
-    pub root_umbral_verifying_pk: Vec<u8>,
+    pub kfrag_signing_pk: Vec<u8>,
     /// Sorted by id. Revoked machines stay as tombstones forever.
     pub machines: Vec<MachineEntry>,
     /// Sorted by name. Groups are never deleted and their `gpk` never changes.
@@ -74,7 +74,7 @@ impl Manifest {
         e.u64(self.version)
             .bytes(&self.prev_hash)
             .u64(self.created_at)
-            .bytes(&self.root_umbral_verifying_pk)
+            .bytes(&self.kfrag_signing_pk)
             .u64(self.machines.len() as u64);
         for m in &self.machines {
             e.str(&m.id)
@@ -133,8 +133,8 @@ impl Manifest {
         })
     }
 
-    pub fn root_verifying_key(&self) -> Result<UmbralPublicKey> {
-        crypto::umbral_pk_from(&self.root_umbral_verifying_pk)
+    pub fn kfrag_verifying_key(&self) -> Result<UmbralPublicKey> {
+        crypto::umbral_pk_from(&self.kfrag_signing_pk)
     }
 
     /// Set of `(group, machine)` memberships.
@@ -153,7 +153,7 @@ impl Manifest {
         if self.version == 1 && self.prev_hash != [0u8; 32] {
             return Err(invalid("genesis manifest must have a zero prev_hash"));
         }
-        self.root_verifying_key()?;
+        self.kfrag_verifying_key()?;
         let mut ed_keys = BTreeSet::new();
         let mut umbral_keys = BTreeSet::new();
         for w in self.machines.windows(2) {
@@ -220,8 +220,8 @@ impl Manifest {
                 "manifest prev_hash does not match the previous manifest",
             ));
         }
-        if self.root_umbral_verifying_pk != prev.root_umbral_verifying_pk {
-            return Err(invalid("root umbral verifying key changed"));
+        if self.kfrag_signing_pk != prev.kfrag_signing_pk {
+            return Err(invalid("kfrag signing key changed"));
         }
         for pm in &prev.machines {
             let m = self
@@ -351,7 +351,7 @@ impl UpdatePackage {
             ));
         }
         self.verify_certs(root_pk, prev, &new_members)?;
-        let signer_vk = m.root_verifying_key()?;
+        let kfrag_signing_pk = m.kfrag_verifying_key()?;
         for k in &self.kfrags {
             let g = m
                 .group(&k.group)
@@ -361,7 +361,7 @@ impl UpdatePackage {
                 .ok_or_else(|| invalid("kfrag for unknown machine"))?;
             crypto::verify_kfrag(
                 &k.kfrag,
-                &signer_vk,
+                &kfrag_signing_pk,
                 &crypto::umbral_pk_from(&g.gpk)?,
                 &crypto::umbral_pk_from(&mach.umbral_pk)?,
             )?;
@@ -405,7 +405,7 @@ impl UpdatePackage {
                 .ok_or_else(|| invalid("group cert for unknown group"))?;
             if c.gversion != g.gversion
                 || c.gpk != g.gpk
-                || c.root_umbral_verifying_pk != m.root_umbral_verifying_pk
+                || c.kfrag_signing_pk != m.kfrag_signing_pk
             {
                 return Err(invalid(format!(
                     "group certificate for {} does not match",
@@ -507,7 +507,7 @@ impl KfragReissue {
                 "reissued kfrags must cover exactly the manifest's memberships",
             ));
         }
-        let signer_vk = manifest.root_verifying_key()?;
+        let kfrag_signing_pk = manifest.kfrag_verifying_key()?;
         for k in &self.kfrags {
             let g = manifest
                 .group(&k.group)
@@ -517,7 +517,7 @@ impl KfragReissue {
                 .ok_or_else(|| invalid("kfrag for unknown machine"))?;
             crypto::verify_kfrag(
                 &k.kfrag,
-                &signer_vk,
+                &kfrag_signing_pk,
                 &crypto::umbral_pk_from(&g.gpk)?,
                 &crypto::umbral_pk_from(&m.umbral_pk)?,
             )?;
@@ -547,12 +547,12 @@ mod tests {
     use super::*;
     use crate::crypto::{UmbralSecretKey, UmbralSigner, ed25519_generate, umbral_pk_bytes};
 
-    fn genesis(root: &crypto::Ed25519SigningKey, signer: &UmbralSigner) -> Manifest {
+    fn genesis(root: &crypto::Ed25519SigningKey, kfrag_signing_key: &UmbralSigner) -> Manifest {
         let mut m = Manifest {
             version: 1,
             prev_hash: [0; 32],
             created_at: 1,
-            root_umbral_verifying_pk: umbral_pk_bytes(&signer.verifying_key()),
+            kfrag_signing_pk: umbral_pk_bytes(&kfrag_signing_key.verifying_key()),
             machines: vec![],
             groups: vec![],
             kfrag_bundle_hash: kfrag_bundle_hash(&[]),
@@ -567,8 +567,8 @@ mod tests {
     fn chain_verification() {
         let root = ed25519_generate();
         let rpk = root.verifying_key().to_bytes();
-        let signer = UmbralSigner::new(UmbralSecretKey::random());
-        let g = genesis(&root, &signer);
+        let kfrag_signing_key = UmbralSigner::new(UmbralSecretKey::random());
+        let g = genesis(&root, &kfrag_signing_key);
         g.verify_link(&rpk, None).unwrap();
 
         let mut m2 = g.clone();
@@ -604,8 +604,8 @@ mod tests {
     #[test]
     fn non_active_member_rejected() {
         let root = ed25519_generate();
-        let signer = UmbralSigner::new(UmbralSecretKey::random());
-        let mut m = genesis(&root, &signer);
+        let kfrag_signing_key = UmbralSigner::new(UmbralSecretKey::random());
+        let mut m = genesis(&root, &kfrag_signing_key);
         m.machines.push(MachineEntry {
             id: "m1".into(),
             ed25519_pk: ed25519_generate().verifying_key().to_bytes(),

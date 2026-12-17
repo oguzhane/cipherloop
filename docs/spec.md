@@ -14,22 +14,42 @@ secret key.
 | R3 | Any member can decrypt any blob of its group | The server re-encrypts the blob's capsule to the requesting member's key, and the member decrypts with its own key |
 | R4 | A unique secret per blob | A fresh random DEK and a fresh Umbral capsule per blob; a leaked DEK exposes one blob |
 | R5 | No group secret on members | Members hold only their own keys. Group secrets exist only on the root |
-| R6 | Disaster recovery | The root decrypts any blob with the group secret (`decrypt_original`), offline, without the server or any member |
+| R6 | Disaster recovery | The root decrypts any blob with the group secret (`decrypt_original`), offline, without the server or any member. All root keys derive from one master root seed, so a single backup taken at `init` covers every group, including later ones |
 | R7 | Minimal disclosure | Members receive certificates for their own groups only; they never see other groups, member lists or the full manifest |
 
 ## 2. Parties and keys
 
 | Party | Secret material | Public material |
 |---|---|---|
-| Root (air-gapped) | Ed25519 root key; Umbral signer key; one Umbral group secret key `gsk` per group (stored as seeds inside the encrypted state file) | the manifest |
-| Machine | Ed25519 identity key; Umbral receiving key (stored as seeds in `keys.json`, mode 0600, optionally passphrase-encrypted) | pinned root Ed25519 public key; its own verified group and membership certificates; highest `gversion` seen per group |
+| Root (air-gapped) | One 256-bit **master root seed** (inside the encrypted state file, plus offline backups). Every root key is derived from it | the manifest |
+| Machine | Ed25519 identity key; Umbral receiving key (stored as seeds in `keys.json`, mode 0600, optionally passphrase-encrypted) | pinned root public key (Ed25519); its own verified group and membership certificates; highest `gversion` seen per group |
 | Server | **none** | `server.db`: manifests, certificates, blobs (backed up); local-only: kfrags, nonces |
 
-- Umbral secret keys are derived from 32-byte seeds with `SecretKeyFactory::make_key(label)`:
-  - group key: `cipherloop/v1/group`
-  - root signer: `cipherloop/v1/root-signer`
-  - machine key: `cipherloop/v1/machine`
-- Group keys never change and are never deleted. They are needed for recovery (R6).
+**Root keys.** "Root" names the offline authority. It holds four kinds of secret:
+
+| Key | Count | Purpose |
+|---|---|---|
+| Master root seed | 1 | Random 32 bytes; the source of every key below; never used directly; the only root secret to back up |
+| Root signing key (Ed25519) | 1 | Signs manifests, update packages, group and membership certificates and kfrag reissues. Its public half (`root.pub`) is pinned by the server and every machine |
+| Kfrag signing key (Umbral) | 1 | Signs kfrags; published as `kfrag_signing_pk` so the server and members can verify kfrags and cfrags |
+| Group key `gsk`/`gpk` (Umbral) | 1 per group | Confidentiality: each blob's DEK is encrypted to `gpk`; `gsk` creates kfrags and decrypts during recovery |
+
+```mermaid
+flowchart TD
+  S["master root seed (32 bytes)"] -->|"make_secret(cipherloop/v1/root-signing)"| R["root signing key (Ed25519)"]
+  S -->|"make_key(cipherloop/v1/kfrag-signing)"| K["kfrag signing key (Umbral)"]
+  S -->|"make_key(cipherloop/v1/group/ops)"| G1["group key of ops"]
+  S -->|"make_key(cipherloop/v1/group/NAME)"| G2["group key of any later group"]
+```
+
+- Derivation uses Umbral's `SecretKeyFactory` seeded with the master root seed. The root signing
+  key is the first 32 bytes of `make_secret(label)`; Umbral keys use `make_key(label)`.
+- 256 bits is enough: the curves (Ed25519, secp256k1) give about 128-bit security, and the
+  public keys are the cheaper target whatever the seed size.
+- Group names are never reused and groups are never deleted, so a name always identifies the
+  same key. Group keys never change. They are needed for recovery (R6).
+- Machine Umbral keys are derived the same way from the machine's own seed, with the label
+  `cipherloop/v1/machine`.
 
 ## 3. Cryptography
 
@@ -43,10 +63,10 @@ secret key.
 
 **Umbral operations**
 - `encrypt(gpk, DEK) → (capsule, enc_dek)`: sender; only `gpk` needed.
-- `generate_kfrags(gsk, pk_member, signer, 1, 1, sign_delegating, sign_receiving)`: root.
-- `KeyFrag::verify(signer_vk, gpk, pk_member)`: server, on upload and on every use.
+- `generate_kfrags(gsk, pk_member, kfrag_signing_key, 1, 1, sign_delegating, sign_receiving)`: root.
+- `KeyFrag::verify(kfrag_signing_pk, gpk, pk_member)`: server, on upload and on every use.
 - `reencrypt(capsule, kfrag) → cfrag`: server, on read.
-- `CapsuleFrag::verify(capsule, signer_vk, gpk, pk_member)`: member.
+- `CapsuleFrag::verify(capsule, kfrag_signing_pk, gpk, pk_member)`: member.
 - `decrypt_reencrypted(sk_member, gpk, capsule, [cfrag], enc_dek) → DEK`: member.
 - `decrypt_original(gsk, capsule, enc_dek) → DEK`: root, disaster recovery.
 
@@ -59,7 +79,7 @@ secret key.
 
 ### Manifest (root-signed, hash-chained)
 ```
-version, prev_hash, created_at, root_umbral_verifying_pk,
+version, prev_hash, created_at, kfrag_signing_pk,
 machines: [{id, ed25519_pk, umbral_pk, status: active|revoked}]   sorted by id
 groups:   [{name, gversion, gpk, share_history, members: [id]}]   sorted by name, members sorted
 kfrag_bundle_hash, cert_bundle_hash, root_sig
@@ -72,7 +92,7 @@ certificates for their own groups instead (see below).
   - Keys are unique across machines.
   - Members are active machines.
 - **Successor rules (v → v+1):**
-  - `prev_hash` matches and the root signer is unchanged.
+  - `prev_hash` matches and the kfrag signing key is unchanged.
   - Machines never disappear or change keys, and revoked machines stay revoked.
   - Groups never disappear and their `gpk` never changes.
   - `gversion` starts at 1. It goes up by exactly one when a group's members or `share_history`
@@ -80,11 +100,11 @@ certificates for their own groups instead (see below).
 
 ### Certificates (root-signed, given to members)
 ```
-GroupCert      {group, gversion, gpk, root_umbral_verifying_pk, issued_at, root_sig}
+GroupCert      {group, gversion, gpk, kfrag_signing_pk, issued_at, root_sig}
 MembershipCert {group, gversion_from, machine_id, ed25519_pk, issued_at, root_sig}
 ```
 - **`GroupCert`:** issued whenever a group is new or its `gversion` changes. A member uses it to
-  encrypt (`gpk`) and to verify cfrags (`root_umbral_verifying_pk`). It contains **no member
+  encrypt (`gpk`) and to verify cfrags (`kfrag_signing_pk`). It contains **no member
   list**.
 - **`MembershipCert`:** issued for every new membership. It proves the machine with that signing
   key joined the group at `gversion_from`. Senders attach it to blobs.
@@ -98,7 +118,7 @@ MembershipCert {group, gversion_from, machine_id, ed25519_pk, issued_at, root_si
   with the previous manifest. `group_certs` must cover exactly the groups that are new or whose
   `gversion` changed.
 - Their hashes must equal `manifest.kfrag_bundle_hash` and `manifest.cert_bundle_hash`.
-- Each kfrag must verify against the root signer, the group's `gpk` and the member's key.
+- Each kfrag must verify against the kfrag signing key, the group's `gpk` and the member's key.
 - Each certificate must match the manifest (gpk, gversion, machine key) and carry a valid root
   signature.
 
@@ -160,7 +180,7 @@ so the root can verify it offline.
 
 **Group view (`GET /v1/me`)**
 - The server returns only the caller's active memberships: `[{group_cert, membership_cert}]`.
-- The member verifies both certificates against the pinned root key, checks that the membership
+- The member verifies both certificates against the pinned root public key, checks that the membership
   certificate is its own, and checks rollback **per group**: it rejects a `gversion` below the
   highest it has seen, or the same `gversion` with different content.
 
@@ -204,6 +224,16 @@ so the root can verify it offline.
   server host, with the server stopped, the operator runs `cipherloop-server import-kfrags`.
 - Removed members aren't in the manifest, so they get nothing. Members who left are skipped by
   the server.
+
+**Losing the root state** (`root.clr` or its passphrase)
+- `cipherloop-root restore --db <copy of server.db> | --package <newest update package>` takes the
+  master root seed and rebuilds `root.clr`.
+- Every manifest must verify against the root signing key derived from the seed, consecutive
+  manifests must link, and `kfrag_signing_pk` and every group's `gpk` must match the seed. A
+  wrong seed or a foreign manifest is rejected.
+- Machines, groups, members and the current manifest come from the newest manifest. Changes that
+  were never exported are lost. If the manifest used is not the newest, the server rejects the
+  next export, so nothing forks.
 
 **Disaster recovery**
 - `cipherloop-server export` writes blobs only (no kfrags), or the operator copies the database.
@@ -259,9 +289,10 @@ The server speaks plain HTTP. Put a TLS-terminating proxy in front of it in prod
 - Metadata visible to the server (sizes, timing, group names, access patterns).
 - Proving to a reader that a sender was **still** a member at send time (the server enforces it).
 
-**Root compromise** exposes every group. Keep the root air-gapped and the state file encrypted,
-keep at least two offline backups of `root.clr` (losing it makes recovery impossible), and
-consider Shamir-splitting the passphrase or storing it in an HSM.
+**Root compromise** exposes every group, and so does the master root seed. Keep the root
+air-gapped and the state file encrypted. Keep at least two offline copies of the master root
+seed: losing both the seed and `root.clr` makes recovery impossible. Consider Shamir-splitting
+the seed or storing it in an HSM.
 
 **Possible future hardening:**
 - Threshold proxies (M-of-N re-encryption servers).

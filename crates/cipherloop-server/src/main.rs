@@ -29,7 +29,7 @@ enum Cmd {
         bind: SocketAddr,
         #[arg(long, env = "CIPHERLOOP_DB", default_value = "cipherloop.db")]
         db: PathBuf,
-        /// File containing the hex Ed25519 root public key (`root.pub` from `cipherloop-root init`).
+        /// File containing the hex root public key (`root.pub` from `cipherloop-root init`).
         #[arg(long, env = "CIPHERLOOP_ROOT_PUB")]
         root_pub: PathBuf,
         #[arg(long, default_value_t = 64)]
@@ -62,7 +62,7 @@ enum Cmd {
         /// Default: <db stem>-kfrags.db.
         #[arg(long, env = "CIPHERLOOP_KFRAG_DB")]
         kfrag_db: Option<PathBuf>,
-        /// File containing the hex Ed25519 root public key.
+        /// File containing the hex root public key.
         #[arg(long, env = "CIPHERLOOP_ROOT_PUB")]
         root_pub: PathBuf,
     },

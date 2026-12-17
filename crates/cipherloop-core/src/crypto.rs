@@ -32,6 +32,16 @@ pub fn ed25519_generate() -> Ed25519SigningKey {
     Ed25519SigningKey::from_bytes(&seed)
 }
 
+/// Ed25519 key derived deterministically from a 32-byte seed and a label.
+pub fn ed25519_from_seed(seed: &[u8], label: &str) -> Result<Ed25519SigningKey> {
+    let f = umbral_pre::SecretKeyFactory::from_secure_randomness(seed)
+        .map_err(|e| Error::Decode(format!("seed: {e}")))?;
+    let secret = f.make_secret(label.as_bytes());
+    let mut sk = zeroize::Zeroizing::new([0u8; 32]);
+    sk.copy_from_slice(&secret.as_secret()[..32]);
+    Ok(Ed25519SigningKey::from_bytes(&sk))
+}
+
 pub fn ed25519_sign(sk: &Ed25519SigningKey, msg: &[u8]) -> [u8; 64] {
     use ed25519_dalek::Signer;
     sk.sign(msg).to_bytes()
@@ -82,21 +92,21 @@ pub fn from_umbral_bytes<T: for<'de> DefaultDeserialize<'de>>(b: &[u8], what: &s
 pub fn generate_kfrag(
     gsk: &UmbralSecretKey,
     receiver: &UmbralPublicKey,
-    signer: &UmbralSigner,
+    kfrag_signing_key: &UmbralSigner,
 ) -> Vec<u8> {
-    let kfrags = umbral_pre::generate_kfrags(gsk, receiver, signer, 1, 1, true, true);
+    let kfrags = umbral_pre::generate_kfrags(gsk, receiver, kfrag_signing_key, 1, 1, true, true);
     to_umbral_bytes(&kfrags[0].clone().unverify())
 }
 
-/// Verifies a kfrag against the root signer, the group key and the intended receiver.
+/// Verifies a kfrag against the kfrag signing key, the group key and the intended receiver.
 pub fn verify_kfrag(
     kfrag: &[u8],
-    signer_vk: &UmbralPublicKey,
+    kfrag_signing_pk: &UmbralPublicKey,
     gpk: &UmbralPublicKey,
     receiver: &UmbralPublicKey,
 ) -> Result<umbral_pre::VerifiedKeyFrag> {
     let kf: KeyFrag = from_umbral_bytes(kfrag, "kfrag")?;
-    kf.verify(signer_vk, Some(gpk), Some(receiver))
+    kf.verify(kfrag_signing_pk, Some(gpk), Some(receiver))
         .map_err(|_| Error::BadSignature("kfrag"))
 }
 
@@ -141,16 +151,16 @@ mod tests {
         let gsk = UmbralSecretKey::random();
         let gpk = gsk.public_key();
         let other_gpk = UmbralSecretKey::random().public_key();
-        let signer = UmbralSigner::new(UmbralSecretKey::random());
+        let kfrag_signing_key = UmbralSigner::new(UmbralSecretKey::random());
         let bob = UmbralSecretKey::random().public_key();
         let eve = UmbralSecretKey::random().public_key();
-        let kf = generate_kfrag(&gsk, &bob, &signer);
-        let vk = signer.verifying_key();
+        let kf = generate_kfrag(&gsk, &bob, &kfrag_signing_key);
+        let vk = kfrag_signing_key.verifying_key();
         assert!(verify_kfrag(&kf, &vk, &gpk, &bob).is_ok());
         assert!(verify_kfrag(&kf, &vk, &gpk, &eve).is_err());
         assert!(verify_kfrag(&kf, &vk, &other_gpk, &bob).is_err());
-        let wrong_signer = UmbralSigner::new(UmbralSecretKey::random()).verifying_key();
-        assert!(verify_kfrag(&kf, &wrong_signer, &gpk, &bob).is_err());
+        let wrong_kfrag_signing_pk = UmbralSigner::new(UmbralSecretKey::random()).verifying_key();
+        assert!(verify_kfrag(&kf, &wrong_kfrag_signing_pk, &gpk, &bob).is_err());
     }
 
     #[test]
@@ -167,5 +177,10 @@ mod tests {
         );
         let pk = umbral_pk_from(&umbral_pk_bytes(&a.public_key())).unwrap();
         assert_eq!(pk, a.public_key());
+
+        let e = ed25519_from_seed(&seed, "x").unwrap().verifying_key();
+        assert_eq!(e, ed25519_from_seed(&seed, "x").unwrap().verifying_key());
+        assert_ne!(e, ed25519_from_seed(&seed, "y").unwrap().verifying_key());
+        assert!(ed25519_from_seed(&seed[..31], "x").is_err());
     }
 }

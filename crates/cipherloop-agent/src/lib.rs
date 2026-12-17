@@ -78,7 +78,7 @@ pub struct SeenGroup {
     pub cert_hash: [u8; 32],
 }
 
-/// Non-secret local state: server, pinned root key and the highest group versions seen.
+/// Non-secret local state: server, pinned root public key and the highest group versions seen.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LocalState {
     pub server: String,
@@ -273,7 +273,7 @@ impl Agent {
 
     // ---------- groups ----------
 
-    /// Fetches this machine's groups and verifies every certificate against the pinned root key.
+    /// Fetches this machine's groups and verifies every certificate against the pinned root public key.
     ///
     /// Only the caller's own groups are returned; the machine never sees other groups or member
     /// lists. A group version lower than one already seen (rollback), or the same version with
@@ -384,7 +384,7 @@ impl Agent {
         let data = blob.open_reencrypted(
             &self.identity.umbral_sk(),
             &crypto::umbral_pk_from(&g.group_cert.gpk)?,
-            &crypto::umbral_pk_from(&g.group_cert.root_umbral_verifying_pk)?,
+            &crypto::umbral_pk_from(&g.group_cert.kfrag_signing_pk)?,
             &resp.cfrag,
         )?;
         Ok(Opened {

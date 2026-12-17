@@ -36,7 +36,7 @@ pub use db::{Db, DbInfo, DbOptions, default_kfrag_path, default_nonce_path, lock
 /// Server configuration.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Pinned Ed25519 root public key.
+    /// Pinned root public key (Ed25519).
     pub root_pk: [u8; 32],
     /// Maximum encrypted payload size in bytes.
     pub max_payload: usize,
@@ -382,7 +382,7 @@ async fn get_blob(
     UrlPath((group, id)): UrlPath<(String, String)>,
 ) -> ApiResult<Json<GetBlobResponse>> {
     let machine = authenticate(&st, &method, &uri, &headers, &[])?;
-    let (stored, kfrag, gpk, signer_vk) = {
+    let (stored, kfrag, gpk, kfrag_signing_pk) = {
         let db = st.db();
         let group = &group;
         // Membership is checked before the lookup, so non-members get the same answer whether
@@ -407,12 +407,12 @@ async fn get_blob(
             .current_manifest()
             .map_err(internal)?
             .ok_or_else(not_found)?;
-        (stored, kfrag, grp.gpk, manifest.root_umbral_verifying_pk)
+        (stored, kfrag, grp.gpk, manifest.kfrag_signing_pk)
     };
     let to_pk = |b: &[u8]| crypto::umbral_pk_from(b).map_err(internal);
     let vkfrag = crypto::verify_kfrag(
         &kfrag,
-        &to_pk(&signer_vk)?,
+        &to_pk(&kfrag_signing_pk)?,
         &to_pk(&gpk)?,
         &to_pk(&machine.umbral_pk)?,
     )

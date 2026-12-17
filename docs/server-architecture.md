@@ -111,7 +111,7 @@ Db       { conn: rusqlite::Connection }      // one connection to one SQLite fil
   (`into_inner`) instead of failing every later request.
 
 **Lock scope on reads**
-- `get_blob` copies what it needs (blob, kfrag, `gpk`, root signer key) while holding the lock,
+- `get_blob` copies what it needs (blob, kfrag, `gpk`, kfrag signing key) while holding the lock,
   then **releases it**.
 - kfrag verification and re-encryption are the CPU-heavy elliptic-curve operations, and they
   run outside the lock.
@@ -188,7 +188,7 @@ membership state and storing the kfrags can be completed.
 Returns the caller's **own** active memberships, each as a `GroupCert` plus the caller's
 `MembershipCert`. This is all a machine learns about membership: there's no machine-facing
 endpoint for the full manifest, other groups or member lists. The agent verifies both
-certificates against its pinned root key and checks rollback per group.
+certificates against its pinned root public key and checks rollback per group.
 
 ### `put_blob`
 1. Authenticate (the signature covers the body).
@@ -211,8 +211,8 @@ certificates against its pinned root key and checks rollback per group.
    - require an active membership in the blob's group;
    - load the group, and if `share_history` is off, require `blob.seq ≥ access_from_seq`;
    - load the caller's kfrag;
-   - read the root signer key from the current manifest.
-3. **After releasing the lock:** `verify_kfrag(kfrag, signer, gpk, caller.umbral_pk)`, then
+   - read the kfrag signing key from the current manifest.
+3. **After releasing the lock:** `verify_kfrag(kfrag, kfrag_signing_pk, gpk, caller.umbral_pk)`, then
    `reencrypt(capsule)` gives the cfrag.
 4. Return `GetBlobResponse`.
 
@@ -266,7 +266,7 @@ measured on a running server.
 | Field | Raw bytes | Base64 chars | Content |
 |---|---|---|---|
 | `ed25519_pk` | 32 | 44 | Ed25519 public key |
-| `umbral_pk`, `gpk`, `root_umbral_verifying_pk` | 33 | 44 | compressed secp256k1 point (SEC1) |
+| `umbral_pk`, `gpk`, `kfrag_signing_pk` | 33 | 44 | compressed secp256k1 point (SEC1) |
 | `prev_hash`, `kfrag_bundle_hash`, `payload_sha256` | 32 | 44 | SHA-256 digest |
 | `root_sig`, `sender_sig`, `sig` | 64 | 88 | Ed25519 signature |
 | `nonce` (blob) | 12 | 16 | AES-GCM nonce |
@@ -320,12 +320,12 @@ Enc(tag, f1, f2, …) = len(tag) ‖ tag ‖ len(f1) ‖ f1 ‖ len(f2) ‖ f2 �
 |---|---|
 | Request (`x-cl-sig`) | `Enc("cipherloop/v1/req", METHOD, path_and_query, SHA-256(body), u64 ts, nonce)`. `METHOD` is upper-case; `path_and_query` is exactly as sent, for example `/v1/groups/ops/blobs?after=3&limit=100` |
 | Blob (`sender_sig`) | `Enc("cipherloop/v1/blob", blob_id, group, sender_id, capsule, enc_dek, nonce, payload_sha256, SHA-256(sender_cert signing bytes))` |
-| Group certificate (`root_sig`) | `Enc("cipherloop/v1/group-cert", group, u64 gversion, gpk, root_umbral_verifying_pk, u64 issued_at)` |
+| Group certificate (`root_sig`) | `Enc("cipherloop/v1/group-cert", group, u64 gversion, gpk, kfrag_signing_pk, u64 issued_at)` |
 | Membership certificate (`root_sig`) | `Enc("cipherloop/v1/membership-cert", group, u64 gversion_from, machine_id, ed25519_pk, u64 issued_at)` |
 | Payload AAD | `Enc("cipherloop/v1/payload", blob_id, group, sender_id)` |
 | Leave (`sig`) | `Enc("cipherloop/v1/leave", group, machine_id, u64 ts)` |
 | Enrollment (`sig`) | `Enc("cipherloop/v1/enroll", id, ed25519_pk, umbral_pk)` |
-| Manifest (`root_sig`; `hash` = SHA-256 of these bytes) | `Enc("cipherloop/v1/manifest", u64 version, prev_hash, u64 created_at, root_umbral_verifying_pk, u64 n_machines, {id, ed25519_pk, umbral_pk, bool active}…, u64 n_groups, {name, u64 gversion, gpk, bool share_history, u64 n_members, member…}…, kfrag_bundle_hash, cert_bundle_hash)` |
+| Manifest (`root_sig`; `hash` = SHA-256 of these bytes) | `Enc("cipherloop/v1/manifest", u64 version, prev_hash, u64 created_at, kfrag_signing_pk, u64 n_machines, {id, ed25519_pk, umbral_pk, bool active}…, u64 n_groups, {name, u64 gversion, gpk, bool share_history, u64 n_members, member…}…, kfrag_bundle_hash, cert_bundle_hash)` |
 | `kfrag_bundle_hash` | `SHA-256(Enc("cipherloop/v1/kfrag-bundle", u64 n, {group, machine_id, kfrag}…))` |
 | Kfrag reissue (`root_sig`) | `Enc("cipherloop/v1/kfrag-reissue", u64 manifest_version, manifest_hash, kfrag_bundle_hash(kfrags))` |
 | `cert_bundle_hash` | `SHA-256(Enc("cipherloop/v1/cert-bundle", u64 n, {SHA-256(group cert), root_sig}…, u64 m, {SHA-256(membership cert), root_sig}…))` |
@@ -346,7 +346,7 @@ Request body (also the content of a `.clu` file written by `cipherloop-root expo
     "version": 4,
     "prev_hash": "+OFS8se9RNLtE203EQ4b…=",
     "created_at": 1797379838,
-    "root_umbral_verifying_pk": "A98xlovtViGZFizdPAgt…",
+    "kfrag_signing_pk": "A98xlovtViGZFizdPAgt…",
     "machines": [
       { "id": "m1", "ed25519_pk": "jlyjEJcUasEDQpOxYdfE…=", "umbral_pk": "Ax5TpaF9XNLvo+RR6JZx…", "status": "active" },
       { "id": "m3", "ed25519_pk": "…", "umbral_pk": "…", "status": "active" }
@@ -363,7 +363,7 @@ Request body (also the content of a `.clu` file written by `cipherloop-root expo
     { "group": "ops", "machine_id": "m4", "kfrag": "lZHEIQMHk5DQ++Ig/DSq…" }
   ],
   "group_certs": [
-    { "group": "ops", "gversion": 3, "gpk": "AoXCu7YhubVYIyC40gp0…", "root_umbral_verifying_pk": "A98xlovtViGZFizdPAgt…",
+    { "group": "ops", "gversion": 3, "gpk": "AoXCu7YhubVYIyC40gp0…", "kfrag_signing_pk": "A98xlovtViGZFizdPAgt…",
       "issued_at": 1797379838, "root_sig": "AGMnIJYzdf+rL6C3XQPO…==" }
   ],
   "membership_certs": [
@@ -397,7 +397,7 @@ Only the caller's own active groups. There are no member lists and nothing about
   "groups": [
     {
       "group_cert": { "group": "ops", "gversion": 3, "gpk": "AoXCu7YhubVYIyC40gp0…",
-                      "root_umbral_verifying_pk": "A98xlovtViGZFizdPAgt…", "issued_at": 1797379838,
+                      "kfrag_signing_pk": "A98xlovtViGZFizdPAgt…", "issued_at": 1797379838,
                       "root_sig": "AGMnIJYzdf+rL6C3XQPO…==" },
       "membership_cert": { "group": "ops", "gversion_from": 3, "machine_id": "m4",
                            "ed25519_pk": "+w4zOz27U3SfjS/v7EhC…=", "issued_at": 1797379838,
@@ -501,7 +501,7 @@ within ±300 s of the server clock. Response: `204` with no body.
 
 | File | Produced by | Format |
 |---|---|---|
-| `root.pub` | `cipherloop-root init` | 64 hex characters (the Ed25519 root public key) and a newline |
+| `root.pub` | `cipherloop-root init` | 64 hex characters (the root public key, Ed25519) and a newline |
 | `update-vN.clu` | `cipherloop-root export` | `UpdatePackage` JSON (the same as the `admin/update` body) |
 | `enroll-<id>.req` | `cipherloop-agent init` | `{"id", "ed25519_pk", "umbral_pk", "sig"}` (see §6.4 for the signed bytes) |
 | `leaves.json` | `cipherloop-server leaves` | `[LeaveRequest]`, oldest first |
@@ -605,7 +605,7 @@ erDiagram
 
 | Table | Contents | Written by | Read by |
 |---|---|---|---|
-| `manifests` | every applied manifest as JSON, plus its chain hash. Never served to machines | `apply_update` | `admin_update` (current), `get_blob` (root signer key) |
+| `manifests` | every applied manifest as JSON, plus its chain hash. Never served to machines | `apply_update` | `admin_update` (current), `get_blob` (kfrag signing key) |
 | `machines` | machine id, keys and `active`/`revoked` status (a copy of the manifest) | `apply_update` | `authenticate` |
 | `groups` | group name, `gpk`, `share_history` | `apply_update` | `get_blob`, `list_blobs` |
 | `memberships` | server-side membership state and `access_from_seq` | `apply_update`, `leave` | every authorization check |
@@ -717,9 +717,9 @@ sequenceDiagram
   S->>S: authenticate
   rect rgb(240,240,240)
   Note over S: holding the DB lock
-  S->>S: load blob → active membership? → history rule → kfrag → gpk, root signer key
+  S->>S: load blob → active membership? → history rule → kfrag → gpk, kfrag signing key
   end
-  S->>S: verify_kfrag(kfrag, signer, gpk, pk_M5)
+  S->>S: verify_kfrag(kfrag, kfrag_signing_pk, gpk, pk_M5)
   S->>S: cfrag = reencrypt(capsule, kfrag)
   S-->>M5: blob + cfrag
 ```
@@ -768,7 +768,7 @@ All errors are returned as JSON `{"error": "<message>"}`.
 ```text
 cipherloop-server serve  --bind <addr>     (env CIPHERLOOP_BIND, default 127.0.0.1:8443)
                          --db <path>       (env CIPHERLOOP_DB,   default cipherloop.db)
-                         --root-pub <file> (env CIPHERLOOP_ROOT_PUB, hex Ed25519 root public key)
+                         --root-pub <file> (env CIPHERLOOP_ROOT_PUB, hex root public key)
                          --max-payload-mib <n> (default 64)
                          --kfrag-db <path> (env CIPHERLOOP_KFRAG_DB, default <db stem>-kfrags.db)
                          --nonce-db <path> (env CIPHERLOOP_NONCE_DB, default <db stem>-nonces.db)
@@ -781,7 +781,7 @@ cipherloop-server import-kfrags <reissue.clk> --db <path> --root-pub <file> [--k
 ```
 
 - **`root.pub`** is the file written by `cipherloop-root init`. Pinning it is the server's only
-  trust anchor.
+  source of trust.
 - **Logging** uses `tracing` with `RUST_LOG`-style filters (default `info`). It logs applied
   updates (version, kfrag count) and leaves. It never logs payloads or keys.
 - **Deployment:** run behind a TLS-terminating reverse proxy. Back up the SQLite file, and

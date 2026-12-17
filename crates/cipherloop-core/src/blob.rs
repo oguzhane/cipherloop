@@ -179,13 +179,13 @@ impl Blob {
         &self,
         my_sk: &UmbralSecretKey,
         gpk: &UmbralPublicKey,
-        root_signer_vk: &UmbralPublicKey,
+        kfrag_signing_pk: &UmbralPublicKey,
         cfrag: &[u8],
     ) -> Result<Vec<u8>> {
         let capsule: Capsule = crypto::from_umbral_bytes(&self.capsule, "capsule")?;
         let cfrag: CapsuleFrag = crypto::from_umbral_bytes(cfrag, "cfrag")?;
         let cfrag = cfrag
-            .verify(&capsule, root_signer_vk, gpk, &my_sk.public_key())
+            .verify(&capsule, kfrag_signing_pk, gpk, &my_sk.public_key())
             .map_err(|_| Error::BadSignature("cfrag"))?;
         let dek = umbral_pre::decrypt_reencrypted(my_sk, gpk, &capsule, [cfrag], &self.enc_dek)
             .map_err(|e| Error::Crypto(format!("umbral decrypt: {e}")))?;
@@ -225,7 +225,7 @@ mod tests {
     struct Fixture {
         gsk: UmbralSecretKey,
         gpk: UmbralPublicKey,
-        signer: UmbralSigner,
+        kfrag_signing_key: UmbralSigner,
         root: Ed25519SigningKey,
         sender: Ed25519SigningKey,
         cert: MembershipCert,
@@ -256,7 +256,7 @@ mod tests {
         Fixture {
             gpk: gsk.public_key(),
             gsk,
-            signer: UmbralSigner::new(UmbralSecretKey::random()),
+            kfrag_signing_key: UmbralSigner::new(UmbralSecretKey::random()),
             cert: membership(&root, &sender, "ops"),
             root,
             sender,
@@ -273,7 +273,7 @@ mod tests {
             group: group.into(),
             gversion,
             gpk: crypto::umbral_pk_bytes(&f.gpk),
-            root_umbral_verifying_pk: crypto::umbral_pk_bytes(&f.signer.verifying_key()),
+            kfrag_signing_pk: crypto::umbral_pk_bytes(&f.kfrag_signing_key.verifying_key()),
             issued_at: 1,
             root_sig: [0; 64],
         };
@@ -371,9 +371,14 @@ mod tests {
     }
 
     fn cfrag_for(f: &Fixture, blob: &Blob, reader: &UmbralSecretKey) -> Vec<u8> {
-        let kf = generate_kfrag(&f.gsk, &reader.public_key(), &f.signer);
-        let vkf =
-            verify_kfrag(&kf, &f.signer.verifying_key(), &f.gpk, &reader.public_key()).unwrap();
+        let kf = generate_kfrag(&f.gsk, &reader.public_key(), &f.kfrag_signing_key);
+        let vkf = verify_kfrag(
+            &kf,
+            &f.kfrag_signing_key.verifying_key(),
+            &f.gpk,
+            &reader.public_key(),
+        )
+        .unwrap();
         reencrypt(&blob.capsule, vkf).unwrap()
     }
 
@@ -385,7 +390,7 @@ mod tests {
             .unwrap();
         let cf = cfrag_for(&f, &blob, &f.reader);
         let pt = blob
-            .open_reencrypted(&f.reader, &f.gpk, &f.signer.verifying_key(), &cf)
+            .open_reencrypted(&f.reader, &f.gpk, &f.kfrag_signing_key.verifying_key(), &cf)
             .unwrap();
         assert_eq!(pt, b"secret data");
         assert_eq!(blob.open_with_group_secret(&f.gsk).unwrap(), b"secret data");
@@ -407,7 +412,7 @@ mod tests {
         let other = UmbralSecretKey::random();
         let cf = cfrag_for(&f, &blob, &other);
         assert!(
-            blob.open_reencrypted(&f.reader, &f.gpk, &f.signer.verifying_key(), &cf)
+            blob.open_reencrypted(&f.reader, &f.gpk, &f.kfrag_signing_key.verifying_key(), &cf)
                 .is_err()
         );
     }
@@ -419,8 +424,13 @@ mod tests {
         let b = seal(&f, b"b");
         let cf_b = cfrag_for(&f, &b, &f.reader);
         assert!(
-            a.open_reencrypted(&f.reader, &f.gpk, &f.signer.verifying_key(), &cf_b)
-                .is_err()
+            a.open_reencrypted(
+                &f.reader,
+                &f.gpk,
+                &f.kfrag_signing_key.verifying_key(),
+                &cf_b
+            )
+            .is_err()
         );
     }
 

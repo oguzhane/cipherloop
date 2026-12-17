@@ -1,7 +1,7 @@
 # cipherloop-agent architecture
 
 `cipherloop-agent` runs on every machine. It owns the machine's **static secret keys**, verifies
-everything the server returns against the pinned root key, and performs encryption and
+everything the server returns against the pinned root public key, and performs encryption and
 decryption locally.
 
 **What the agent does:**
@@ -46,7 +46,7 @@ flowchart TB
     CLI["cipherloop-agent CLI<br/>(main.rs)"]
     Lib["Agent library<br/>(lib.rs)"]
     Keys[("keys.json<br/>Identity seeds<br/>0600, optional passphrase")]
-    State[("state.json<br/>server URL, pinned root key,<br/>highest gversion per group")]
+    State[("state.json<br/>server URL, pinned root public key,<br/>highest gversion per group")]
     CLI --> Lib
     Lib --> Keys
     Lib --> State
@@ -141,7 +141,7 @@ The agent's home directory defaults to `~/.cipherloop`; override it with `--home
 Agent {
   identity: Identity,
   server: String,                 // base URL, trailing '/' removed
-  root_pk: [u8; 32],              // pinned Ed25519 root public key
+  root_pk: [u8; 32],              // pinned root public key (Ed25519)
   home: Option<PathBuf>,          // None = in-memory agent (nothing persisted)
   seen: Mutex<BTreeMap<String, SeenGroup>>,  // highest gversion + cert hash per group (rollback anchors)
   http: reqwest::Client,
@@ -194,11 +194,11 @@ sequenceDiagram
 ## 7. Group certificates and rollback protection
 
 The agent never sees the manifest. It asks the server for **its own** groups only, and verifies
-what comes back against the root key it pinned at `init`:
+what comes back against the root public key it pinned at `init`:
 
 ```text
 GET /v1/me → { machine_id, groups: [ { group_cert, membership_cert } ] }
-GroupCert      { group, gversion, gpk, root_umbral_verifying_pk, issued_at, root_sig }
+GroupCert      { group, gversion, gpk, kfrag_signing_pk, issued_at, root_sig }
 MembershipCert { group, gversion_from, machine_id, ed25519_pk, issued_at, root_sig }
 ```
 
@@ -225,7 +225,7 @@ flowchart TD
 | `gversion` not lower than the highest seen | hiding a recent change (for example a removal) by serving an older group version |
 | Same `gversion`, different certificate hash → fork error | the server showing different views of a group to different machines |
 
-**What the agent learns:** for each of its groups, the name, `gpk`, version and root signer key.
+**What the agent learns:** for each of its groups, the name, `gpk`, version and kfrag signing key.
 It learns nothing about other groups or other members. Other machines appear only as senders of
 blobs it reads (see [§8.2](#82-get-download-verify-decrypt)).
 
@@ -281,9 +281,9 @@ sequenceDiagram
   A->>A: blob.group and blob.blob_id == requested
   A->>S: groups() → my GroupCert for blob.group (verified)
   A->>A: verify_sender_cert: sender cert root-signed, same group and sender,<br/>gversion_from ≤ my gversion, sender_sig valid
-  A->>A: gpk and root signer key from my GroupCert
-  A->>A: open_reencrypted(umbral_sk, gpk, signer_vk, cfrag)
-  Note over A: verify cfrag (capsule, signer, gpk, own pk)<br/>DEK = decrypt_reencrypted<br/>data = AES-GCM open with AAD
+  A->>A: gpk and kfrag signing key from my GroupCert
+  A->>A: open_reencrypted(umbral_sk, gpk, kfrag_signing_pk, cfrag)
+  Note over A: verify cfrag (capsule, kfrag signing key, gpk, own pk)<br/>DEK = decrypt_reencrypted<br/>data = AES-GCM open with AAD
   A-->>App: Opened {blob_id, group, sender_id, seq, stored_at, data}
 ```
 
@@ -291,7 +291,7 @@ sequenceDiagram
 |---|---|
 | `group` and `blob_id` match the request | the server substituting another blob |
 | sender certificate (root-signed, for this group and sender) + `sender_sig` under the certified key | forged blobs; blobs signed by a machine that was never in the group; a tampered capsule, enc_dek, nonce, payload or certificate |
-| cfrag verification against the capsule, root signer, `gpk` and own public key | forged cfrags, or ones made for another member, capsule or group |
+| cfrag verification against the capsule, kfrag signing key, `gpk` and own public key | forged cfrags, or ones made for another member, capsule or group |
 | AES-GCM with AAD `blob_id‖group‖sender_id` | a payload moved to another blob, group or sender |
 
 The reader needs **no directory**: the blob itself carries the sender's certificate. Blobs from
@@ -330,7 +330,7 @@ cipherloop-agent [--home DIR] <command>        (env CIPHERLOOP_HOME, default ~/.
 
 | Command | Needs keys | What it does |
 |---|---|---|
-| `init --id ID --server URL --root-pub FILE [--out FILE]` | creates them | generate the identity, pin the root key, write `keys.json`, `state.json` and `enroll-<id>.req`, print the fingerprint |
+| `init --id ID --server URL --root-pub FILE [--out FILE]` | creates them | generate the identity, pin the root public key, write `keys.json`, `state.json` and `enroll-<id>.req`, print the fingerprint |
 | `enroll-request --out FILE` | yes | re-export the enrollment request |
 | `fingerprint` | yes | print the id and key fingerprint |
 | `put --group G --id ID FILE` | yes | encrypt a file (`-` for stdin) and upload under the given id (unique within the group); prints the id |
@@ -362,7 +362,7 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf
 | Threat | Outcome |
 |---|---|
 | Server reads stored data | Encryption happens on the machine; the server sees only capsules and ciphertext |
-| Server forges a group, group key or membership | Rejected: certificates must be signed by the pinned root key |
+| Server forges a group, group key or membership | Rejected: certificates must be signed by the pinned root public key |
 | Server serves an older group version (to hide a change) | `Error::Rollback` |
 | Server shows different views of a group (fork) | Same-version hash mismatch is detected |
 | Server substitutes or tampers with a blob | `blob_id` check, sender certificate and signature, AAD |

@@ -61,7 +61,10 @@ stop_server() {
 }
 
 step "root: init and genesis"
-"${ROOT[@]}" init >/dev/null
+"${ROOT[@]}" init --master-seed-out seed.txt >/dev/null
+expect_out "copy matches" "${ROOT[@]}" master-seed check --master-seed-file seed.txt
+echo "$(printf 'ab%.0s' $(seq 1 32))" > wrong-seed.txt
+expect_fail_with "NOT the master root seed" "${ROOT[@]}" master-seed check --master-seed-file wrong-seed.txt
 "${ROOT[@]}" export --out v1.clu
 
 step "server: start on $URL"
@@ -118,5 +121,21 @@ step "disaster recovery"
 cmp q4.txt recovered/ops/reports/q4.txt.bin || fail "recovered content differs"
 "${ROOT[@]}" recover --db server.db --group ops --out recovered-db
 cmp q4.txt recovered-db/ops/reports/q4.txt.bin || fail "recovered (db) content differs"
+
+step "lost root state: restore from the master root seed"
+sqlite3 server.db ".backup server-copy.db"
+mv root.clr root.clr.lost
+expect_fail_with "does not verify with this master root seed" \
+  "${ROOT[@]}" restore --db server-copy.db --master-seed-file wrong-seed.txt
+expect_out "from manifest v3" \
+  "${ROOT[@]}" restore --db server-copy.db --master-seed-file seed.txt --root-pub root.pub
+expect_fail_with "already exists" "${ROOT[@]}" restore --package v3.clu --master-seed-file seed.txt
+"${ROOT[@]}" recover --db server-copy.db --out recovered-restored
+cmp q4.txt recovered-restored/ops/reports/q4.txt.bin || fail "content differs after restore"
+"${ROOT[@]}" group add ops m3
+"${ROOT[@]}" export --out v4.clu
+"$AGENT" upload v4.clu --server "$URL"
+"$AGENT" --home m3 get --group ops reports/q4.txt -o got3.txt
+cmp q4.txt got3.txt || fail "new member after restore cannot read"
 
 printf '\nCLI smoke test passed\n'

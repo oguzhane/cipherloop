@@ -12,7 +12,7 @@ offline root can still recover every blob.
 
 ```mermaid
 flowchart LR
-  Root["Air-gapped root<br/>group secret keys"] -->|"signed manifest + per-member kfrags (USB)"| Server
+  Root["Air-gapped root<br/>master root seed → all root keys"] -->|"signed manifest + per-member kfrags (USB)"| Server
   M1["Machine m1"] -->|"encrypt with the group public key"| Server["Server<br/>ciphertext + kfrags only"]
   Server -->|"re-encrypt for m2 (cfrag)"| M2["Machine m2<br/>decrypts with its own key"]
 ```
@@ -46,7 +46,7 @@ flowchart LR
 | Sender-chosen ids | Any path-like id such as `reports/2026/q4.pdf`, unique within its group; a duplicate gets 409 and nothing is ever overwritten |
 | Per-group history control | Newcomers can read older blobs only if the group allows it |
 | Tamper and rollback detection | Signed blobs with root-signed sender certificates, root-signed group certificates with per-group rollback checks, verified cfrags |
-| Disaster recovery | The root decrypts any blob offline, with no server or member needed |
+| Disaster recovery | The root decrypts any blob offline, with no server or member needed. One master root seed, backed up once, covers every group |
 
 **What you trust the server for:** deleting kfrags, enforcing membership, and staying available.
 See the [security model](docs/spec.md#7-security-model) for the full list.
@@ -73,7 +73,7 @@ scripts/e2e-cli.sh            # smoke test of the real binaries
 
 ```sh
 # air-gapped root
-cipherloop-root init                               # creates root.clr (encrypted) + root.pub
+cipherloop-root init                               # creates root.clr (encrypted) + root.pub, prints the master root seed
 cipherloop-root export --out v1.clu                # genesis manifest
 
 # server host
@@ -103,13 +103,19 @@ cipherloop-agent get --group ops reports/2026/q4.pdf -o report.pdf     # on any 
 | Leave a group (by the member) | `cipherloop-agent leave ops` (immediate). Later, on the server host: `cipherloop-server leaves --out leaves.json`, then `cipherloop-root group apply-leaves leaves.json`, then `export` |
 | Change history sharing | `cipherloop-root group set-history ops on\|off`, then `export` and upload |
 | Lost kfrag database (for example after a restore) | `cipherloop-root reissue-kfrags --out reissue.clk`; on the server host, with the server stopped, `cipherloop-server import-kfrags reissue.clk --db … --root-pub root.pub` |
+| Lost root state (`root.clr` or its passphrase) | `cipherloop-root restore --db <copy of server db> --root-pub root.pub` (or `--package <newest update package>`); enter the master root seed and a new passphrase |
 | Disaster recovery | `cipherloop-server export --out blobs.clx`, then `cipherloop-root recover --in blobs.clx --out recovered/` (or `recover --db <copy of server db>`), which writes `recovered/<group>/<id>.bin` |
 
 ## Operating notes
 
 - **TLS:** the server speaks plain HTTP. Put a TLS-terminating proxy in front of it.
-- **Root state:** `root.clr` holds every group secret. Keep it air-gapped, with at least two
-  encrypted offline backups. Losing it makes recovery impossible.
+- **Root secrets:** every root key (root signing key, kfrag signing key, one group key per
+  group) is derived from the **master root seed** that `init` prints once. Write it down and
+  keep at least two offline copies; this single backup also covers groups created later.
+  `cipherloop-root master-seed check` verifies a copy, and `master-seed show` prints it again.
+  `root.clr` is an encrypted working copy that `cipherloop-root restore` can rebuild. Anyone with
+  the seed can read every blob, and losing both the seed and `root.clr` makes recovery
+  impossible.
 - **Machine keys:** set `CIPHERLOOP_AGENT_PASSPHRASE` at `init` to encrypt them at rest.
 - **Server backups:** back up only `server.db` (blobs and non-secret state) with Litestream, and
   run the server with `--litestream`. Kfrags (`server-kfrags.db`) and nonces

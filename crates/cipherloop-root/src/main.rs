@@ -11,10 +11,13 @@ use cipherloop_core::{
     blob::{Blob, BlobExport},
     enroll::{EnrollRequest, key_fingerprint},
     leave::LeaveRequest,
-    manifest::MachineStatus,
+    manifest::{MachineStatus, UpdatePackage},
     sealed::KdfParams,
 };
-use cipherloop_root::{BlobFilter, RootState, read_blobs_from_db, recovered_path, write_private};
+use cipherloop_root::{
+    BlobFilter, MasterSeed, RootState, parse_master_seed, read_blobs_from_db,
+    read_manifests_from_db, recovered_path, write_private,
+};
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
@@ -44,7 +47,28 @@ enum Cmd {
     Init {
         #[arg(long, default_value = "root.pub")]
         root_pub_out: PathBuf,
+        /// Write the master root seed to this file instead of printing it.
+        #[arg(long)]
+        master_seed_out: Option<PathBuf>,
     },
+    /// Rebuild a lost root state from the master root seed and the signed manifests.
+    Restore {
+        /// A copy of the server database: every manifest in it is verified as a chain.
+        #[arg(long, conflicts_with = "package", required_unless_present = "package")]
+        db: Option<PathBuf>,
+        /// An update package written by `export` (use the newest one).
+        #[arg(long)]
+        package: Option<PathBuf>,
+        /// Read the master root seed from this file instead of prompting.
+        #[arg(long)]
+        master_seed_file: Option<PathBuf>,
+        /// Also check the derived root public key against this pinned file.
+        #[arg(long)]
+        root_pub: Option<PathBuf>,
+    },
+    /// Show or check the master root seed.
+    #[command(subcommand)]
+    MasterSeed(SeedCmd),
     /// Show machines, groups and the current manifest version.
     Show,
     /// Enroll or revoke machines.
@@ -75,6 +99,18 @@ enum Cmd {
         ids: Vec<String>,
         #[arg(long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum SeedCmd {
+    /// Print the master root seed, to make another backup copy.
+    Show,
+    /// Check that a backup copy of the master root seed is correct.
+    Check {
+        /// Read the copy from this file instead of prompting.
+        #[arg(long)]
+        master_seed_file: Option<PathBuf>,
     },
 }
 
@@ -136,6 +172,18 @@ fn passphrase(cli: &Cli, confirm: bool) -> Result<Zeroizing<String>> {
     Ok(p)
 }
 
+fn read_master_seed(file: Option<&Path>) -> Result<MasterSeed> {
+    let text = Zeroizing::new(match file {
+        Some(p) => fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
+        None => rpassword::prompt_password("Master root seed: ")?,
+    });
+    parse_master_seed(&text)
+}
+
+const SEED_WARNING: &str = "This master root seed is the only backup of every root key, including \
+the keys of groups created later. Keep at least two offline copies (paper or a safe). Anyone who \
+has it can read every blob and act as the root.";
+
 fn kdf(cli: &Cli) -> KdfParams {
     if cli.insecure_fast_kdf {
         KdfParams::TEST
@@ -154,7 +202,11 @@ fn confirm(prompt: &str) -> Result<bool> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Cmd::Init { root_pub_out } = &cli.cmd {
+    if let Cmd::Init {
+        root_pub_out,
+        master_seed_out,
+    } = &cli.cmd
+    {
         ensure!(
             !cli.state.exists(),
             "{} already exists",
@@ -169,7 +221,65 @@ fn main() -> Result<()> {
         )?;
         println!("root state: {}", cli.state.display());
         println!("root public key: {}", hex::encode(st.root_public_key()));
+        match master_seed_out {
+            Some(p) => {
+                write_private(p, format!("{}\n", *st.master_seed_text()).as_bytes())?;
+                println!("master root seed written to {}", p.display());
+            }
+            None => println!("\nmaster root seed: {}", *st.master_seed_text()),
+        }
+        println!("{SEED_WARNING}\n");
         println!("next: run `export` to create the genesis manifest (v1)");
+        return Ok(());
+    }
+    if let Cmd::Restore {
+        db,
+        package,
+        master_seed_file,
+        root_pub,
+    } = &cli.cmd
+    {
+        ensure!(
+            !cli.state.exists(),
+            "{} already exists; restore only writes a new state file",
+            cli.state.display()
+        );
+        let manifests = match (db, package) {
+            (Some(p), _) => read_manifests_from_db(p)?,
+            (None, Some(p)) => {
+                let pkg: UpdatePackage = serde_json::from_slice(
+                    &fs::read(p).with_context(|| format!("reading {}", p.display()))?,
+                )?;
+                vec![pkg.manifest]
+            }
+            (None, None) => bail!("--db or --package is required"),
+        };
+        let seed = read_master_seed(master_seed_file.as_deref())?;
+        let st = RootState::restore(&seed, &manifests)?;
+        if let Some(p) = root_pub {
+            let pinned =
+                fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            ensure!(
+                pinned.trim() == hex::encode(st.root_public_key()),
+                "the master root seed does not produce the root public key in {}",
+                p.display()
+            );
+        }
+        let pass = passphrase(&cli, true)?;
+        st.save(&cli.state, pass.as_bytes(), kdf(&cli))?;
+        println!(
+            "restored {} from manifest v{} ({} machine(s), {} group(s))",
+            cli.state.display(),
+            st.version(),
+            st.machines.len(),
+            st.groups.len()
+        );
+        println!("root public key: {}", hex::encode(st.root_public_key()));
+        println!(
+            "changes made after v{} that were never exported are lost; re-apply pending leave \
+             requests with a fresh `cipherloop-server leaves` export",
+            st.version()
+        );
         return Ok(());
     }
 
@@ -177,7 +287,22 @@ fn main() -> Result<()> {
     let mut st = RootState::load(&cli.state, pass.as_bytes())?;
     let mut dirty = true;
     match &cli.cmd {
-        Cmd::Init { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Restore { .. } => unreachable!(),
+        Cmd::MasterSeed(SeedCmd::Show) => {
+            dirty = false;
+            println!("master root seed: {}", *st.master_seed_text());
+            println!("{SEED_WARNING}");
+        }
+        Cmd::MasterSeed(SeedCmd::Check { master_seed_file }) => {
+            dirty = false;
+            let seed = read_master_seed(master_seed_file.as_deref())?;
+            ensure!(
+                st.has_master_seed(&seed),
+                "this is NOT the master root seed of {}",
+                cli.state.display()
+            );
+            println!("ok: the copy matches the master root seed");
+        }
         Cmd::Show => {
             dirty = false;
             show(&st)?;
